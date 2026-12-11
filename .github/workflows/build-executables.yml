@@ -1,0 +1,54 @@
+name: Build AegisLink Executables
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run AegisLink PC security & tunnel tests
+        run: python3 -m unittest discover -s pc/tests -v
+
+  build-pc-executables:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: aegislink-windows-x64.exe
+            built_file: pc/dist/aegislink.exe
+          - os: ubuntu-latest
+            artifact_name: aegislink-linux-x64
+            built_file: pc/dist/aegislink
+          - os: macos-latest
+            artifact_name: aegislink-macos-arm64
+            built_file: pc/dist/aegislink
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyInstaller & optional QR support
+        run: python -m pip install --upgrade pip pyinstaller qrcode
+      - name: Compile standalone native executable
+        working-directory: pc
+        run: pyinstaller --clean --noconfirm aegislink.spec
+      - name: Smoke-test compiled executable
+        shell: bash
+        run: |
+          ./${{ matrix.built_file }} --help
+          cp ${{ matrix.built_file }} ${{ matrix.artifact_name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}
