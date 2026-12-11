@@ -35,8 +35,46 @@ Key security invariants:
 ## Project Layout
 
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — `AegisMux v1` 12-byte binary frame format & security specification.
-- [`pc/`](pc/) — Cross-platform Python 3.11+ PC companion daemon, PKI, pairing server, cross-platform input backends, `scrcpy` bridge, optional zero-knowledge relay, and tests.
-- [`android/`](android/) — Native Android Kotlin + Jetpack Compose app (minSdk 29 / Android 10+, targetSdk 35).
+- [`pc/`](pc/) — Cross-platform Python 3.11+ PC companion daemon, PKI, pairing server, cross-platform input backends, `scrcpy` bridge, optional zero-knowledge relay, executable packagers (`build_exe.py`, `aegislink.spec`, `scripts/`), and tests.
+- [`android/`](android/) — Native Android Kotlin + Jetpack Compose app (minSdk 29 / Android 10+, targetSdk 35) with full Settings UI for all Android & synced PC options.
+- [`.github/workflows/build-executables.yml`](.github/workflows/build-executables.yml) — Automated CI builds for standalone Windows (`.exe`), Linux, and macOS executables.
+
+---
+
+## Compiling & Running the PC Companion as an Executable
+
+You have **three** ready-to-use executable options:
+
+### Option A — Ready-Made Portable Single-File Executable (Already Built!)
+Built directly in [`pc/dist/`](pc/dist/) (28 KB, zero pip dependencies, requires Python 3.11+):
+- **Linux / macOS**: `./pc/dist/aegislink --help`
+- **Windows / All OS**: `python pc/dist/aegislink.pyz --help`
+- Rebuild anytime: `python3 pc/build_exe.py`
+
+### Option B — Standalone Native Executable (Zero Python Required on Target PC)
+Uses PyInstaller ([`pc/aegislink.spec`](pc/aegislink.spec)) to bundle Python + AegisLink into one native binary:
+- **Windows (`pc\dist\aegislink.exe`)**:
+  ```powershell
+  .\pc\scripts\build_windows.ps1
+  ```
+- **Linux / macOS (`pc/dist/aegislink`)**:
+  ```bash
+  ./pc/scripts/build_unix.sh
+  ```
+
+### Option C — Automatic Cross-Platform GitHub Builds (Windows `.exe`, Linux, macOS)
+[`.github/workflows/build-executables.yml`](.github/workflows/build-executables.yml) automatically runs all tests and compiles downloadable standalone binaries (`aegislink-windows-x64.exe`, `aegislink-linux-x64`, `aegislink-macos-arm64`) on every push.
+
+---
+
+## Configuration Options (All Accessible in the Android App)
+
+Open the **Settings** and **scrcpy** tabs in the Android app to configure everything live:
+- **Connection & Transport**: PC Host/IP, Port, Direct vs. Zero-Knowledge Relay mode (Relay Host/Port/Room + 48-char random token generator + one-tap sync to PC), Heartbeat interval (5–120s), Reconnect backoff, Partial WakeLock, High-Perf Wi-Fi Lock.
+- **Touchpad & Remote Input**: Touchpad sensitivity (`0.5x–3.5x`), scroll speed (`1–10`), invert scroll direction, haptic feedback.
+- **Locked-Phone `scrcpy` & ADB**: Master `Allow Remote scrcpy` toggle, ADB loopback port, Wireless Debugging mDNS auto-detect & auto-fallback, optional rooted `adbd` auto-start, battery optimization exemption, plus PC-synced `scrcpy` defaults (Privacy Mode `--turn-screen-off`, `--stay-awake`, resolution, bitrate, max FPS).
+- **Live PC Companion Controls (mTLS-synced)**: PC display name, pause/enable PC remote input, clipboard sync toggle, audit logging toggle, dry-run toggle, and a read-only view of PC-allowlisted custom actions (`allowed_actions` can only be edited locally on the PC in `~/.aegislink/config.json` for security).
+- **App Security & Boot**: Direct Boot auto-start after reboot, BiometricPrompt lock gate, and one-tap key wipe/unpair.
 
 ---
 

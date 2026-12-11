@@ -67,9 +67,13 @@ All control payloads are JSON objects with `"type"` and optional `"id"` (for req
 - `pc_action`: `{"type": "pc_action", "action": "lock_screen"|"sleep"|"custom:<allowlisted_id>"}`
 - `clipboard_set`: `{"type": "clipboard_set", "text": "..."}`
 - `clipboard_get`: `{"type": "clipboard_get", "id": "req-1"}`
+- `get_pc_config`: `{"type": "get_pc_config", "id": "cfg-1"}`
+- `update_pc_config`: `{"type": "update_pc_config", "id": "cfg-2", "config": {"pc_name": "...", "input_enabled": true, "clipboard_sync_enabled": true, "dry_run": false, "audit_logging_enabled": true, "scrcpy_defaults": {"turn_screen_off": true, "stay_awake": true, "max_size": 1280, "bit_rate": "4M", "max_fps": 60}, "relay": {"enabled": false, "host": "", "port": 8445, "room": ""}}}`
+  - **Security invariant**: `allowed_actions` is strictly read-only from Android and rejected if present in `update_pc_config`.
 
 ### PC → Phone
-- `hello_ack`: `{"type": "hello_ack", "pc_name": "...", "allowed_actions": ["lock_screen", ...], "protocol": "aegismux-v1"}`
+- `hello_ack`: `{"type": "hello_ack", "pc_name": "...", "allowed_actions": ["lock_screen", ...], "pc_config": {...}, "protocol": "aegismux-v1"}`
+- `pc_config`: `{"type": "pc_config", "id": "cfg-1", "ok": true, "config": {...}}`
 - `action_result`: `{"type": "action_result", "id": "req-1", "ok": true, "data": ...}`
 - `request_status`: `{"type": "request_status"}`
 - `wake_hint`: `{"type": "wake_hint"}` (optional notification/wake hint before launching `scrcpy`)
