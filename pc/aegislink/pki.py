@@ -210,8 +210,14 @@ class PKIManager:
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            ca_ext = tmp / "ca.ext"
-            ca_ext.write_text(
+            ca_cfg = tmp / "ca.cnf"
+            ca_cfg.write_text(
+                "[req]\n"
+                "distinguished_name=dn\n"
+                "x509_extensions=v3_ca\n"
+                "prompt=no\n"
+                "[dn]\n"
+                f"CN=AegisLink Local CA ({cn})\n"
                 "[v3_ca]\n"
                 "basicConstraints=critical,CA:TRUE,pathlen:0\n"
                 "keyUsage=critical,keyCertSign,cRLSign\n"
@@ -232,10 +238,8 @@ class PKIManager:
                     "3650",
                     "-key",
                     str(self.ca_key),
-                    "-subj",
-                    f"/CN=AegisLink Local CA ({cn})",
-                    "-extfile",
-                    str(ca_ext),
+                    "-config",
+                    str(ca_cfg),
                     "-extensions",
                     "v3_ca",
                     "-out",
