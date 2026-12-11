@@ -230,6 +230,77 @@ class TestEndToEndSecurityAndTunnel(unittest.IsolatedAsyncioTestCase):
             self.assertIn(("mouse_click", ("left", "click")), backend.events)
             self.assertIn(("text_input", "secure!"), backend.events)
 
+            # --- Part A2: Live Bidirectional PC Config Sync & Security Guards ---
+            await p_mux.write_frame(Frame.ctrl_json({"type": "get_pc_config", "id": "cfg1"}))
+            cfg_resp = await read_frame(p_reader)
+            assert cfg_resp is not None
+            self.assertTrue(cfg_resp.json_payload()["ok"])
+            self.assertEqual(cfg_resp.json_payload()["config"]["pc_name"], "TestWorkstation")
+
+            # Android updates safe PC runtime settings (scrcpy defaults + pause input + disable clipboard)
+            await p_mux.write_frame(
+                Frame.ctrl_json(
+                    {
+                        "type": "update_pc_config",
+                        "id": "cfg2",
+                        "config": {
+                            "pc_name": "Studio-PC",
+                            "input_enabled": False,
+                            "clipboard_sync_enabled": False,
+                            "scrcpy_defaults": {
+                                "turn_screen_off": True,
+                                "max_size": 1080,
+                                "bit_rate": "8M",
+                                "max_fps": 90,
+                            },
+                        },
+                    }
+                )
+            )
+            upd_resp = await read_frame(p_reader)
+            assert upd_resp is not None
+            self.assertTrue(upd_resp.json_payload()["ok"])
+            self.assertEqual(upd_resp.json_payload()["config"]["scrcpy_defaults"]["bit_rate"], "8M")
+
+            # Verify live enforcement: mouse_move & clipboard_get rejected while paused/disabled
+            await p_mux.write_frame(Frame.ctrl_json({"type": "mouse_move", "id": "m_paused", "dx": 5, "dy": 5}))
+            paused_resp = await read_frame(p_reader)
+            assert paused_resp is not None
+            self.assertFalse(paused_resp.json_payload()["ok"])
+
+            await p_mux.write_frame(Frame.ctrl_json({"type": "clipboard_get", "id": "c_dis"}))
+            cdis_resp = await read_frame(p_reader)
+            assert cdis_resp is not None
+            self.assertFalse(cdis_resp.json_payload()["ok"])
+
+            # Security invariant: Android MUST NEVER be allowed to modify allowed_actions remotely
+            await p_mux.write_frame(
+                Frame.ctrl_json(
+                    {
+                        "type": "update_pc_config",
+                        "id": "cfg_evil",
+                        "config": {"allowed_actions": {"pwn": ["sh", "-c", "id"]}},
+                    }
+                )
+            )
+            evil_resp = await read_frame(p_reader)
+            assert evil_resp is not None
+            self.assertFalse(evil_resp.json_payload()["ok"])
+
+            # Re-enable input & clipboard
+            await p_mux.write_frame(
+                Frame.ctrl_json(
+                    {
+                        "type": "update_pc_config",
+                        "id": "cfg3",
+                        "config": {"input_enabled": True, "clipboard_sync_enabled": True},
+                    }
+                )
+            )
+            reenable_resp = await read_frame(p_reader)
+            assert reenable_resp is not None
+            self.assertTrue(reenable_resp.json_payload()["ok"])
+
             # --- Part B: Encrypted Remote scrcpy / ADB Loopback Tunnel While Phone Is Locked ---
             # Run a background phone-side tunnel loop to handle STREAM_OPEN("adb") strictly to 127.0.0.1
             phone_streams: dict[int, asyncio.StreamWriter] = {}
@@ -273,6 +344,8 @@ class TestEndToEndSecurityAndTunnel(unittest.IsolatedAsyncioTestCase):
             ipc_resp = await send_ipc_request(pki.state_dir, {"cmd": "open_adb_proxy"})
             self.assertTrue(ipc_resp["ok"])
             self.assertEqual(ipc_resp["local_host"], "127.0.0.1")
+            self.assertEqual(ipc_resp["scrcpy_defaults"]["max_size"], 1080)
+            self.assertEqual(ipc_resp["scrcpy_defaults"]["bit_rate"], "8M")
             proxy_port = ipc_resp["local_port"]
 
             # Simulate PC adb/scrcpy sending 128 KiB binary stream through the encrypted mTLS tunnel!
@@ -359,6 +432,60 @@ class TestZeroKnowledgeRelay(unittest.IsolatedAsyncioTestCase):
             await w2.wait_closed()
         finally:
             await relay.stop()
+
+    async def test_end_to_end_mtls_over_zero_knowledge_relay(self) -> None:
+        from aegislink.config import PCConfig, RelayConfig
+
+        relay = ZeroKnowledgeRelay(host="127.0.0.1", port=0)
+        await relay.start()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            pki = PKIManager(tmp / "state")
+            pki.init_pki(pc_name="RelayPC", extra_hosts=["127.0.0.1"])
+            key_pem, csr_pem = pki.generate_client_key_and_csr("RelayPhone")
+            cert_pem, _ = pki.sign_client_csr(csr_pem, "RelayPhone")
+            c_cert = tmp / "phone.crt"
+            c_key = tmp / "phone.key"
+            c_cert.write_bytes(cert_pem)
+            c_key.write_bytes(key_pem)
+
+            room = "b" * 48
+            cfg = PCConfig(
+                pc_name="RelayPC",
+                relay=RelayConfig(enabled=True, host="127.0.0.1", port=relay.bound_port, room=room),
+            )
+            daemon = AegisLinkServer(
+                pki=pki,
+                bind_host="127.0.0.1",
+                port=0,
+                ipc_port=0,
+                input_backend=DryRunInputBackend(),
+                config=cfg,
+            )
+            await daemon.start()
+            try:
+                # Phone connects to relay, pairs room, and upgrades pipe to TLS 1.3 mTLS
+                r, w = await asyncio.open_connection("127.0.0.1", relay.bound_port)
+                w.write((json.dumps({"role": "phone", "room": room}) + "\n").encode())
+                await w.drain()
+                paired = json.loads((await asyncio.wait_for(r.readline(), timeout=5.0)).decode())
+                self.assertTrue(paired["ok"])
+
+                client_ssl = pki.create_client_ssl_context(c_cert, c_key)
+                await w.start_tls(client_ssl)
+
+                mux = MuxWriter(w)
+                await mux.write_frame(Frame.ctrl_json({"type": "hello", "device_name": "RelayPhone"}))
+                ack = await asyncio.wait_for(read_frame(r), timeout=5.0)
+                assert ack is not None
+                self.assertEqual(ack.json_payload()["type"], "hello_ack")
+                self.assertEqual(ack.json_payload()["pc_name"], "RelayPC")
+
+                mux.close()
+                await mux.wait_closed()
+            finally:
+                await daemon.stop()
+                await relay.stop()
 
 
 if __name__ == "__main__":

@@ -461,7 +461,17 @@ class AegisLinkServer:
 
                 # Upgrade the opaque relayed TCP pipe to server-side TLS 1.3 mTLS!
                 assert self._ssl_ctx is not None
-                await writer.start_tls(self._ssl_ctx)
+                await writer.drain()
+                loop = asyncio.get_running_loop()
+                protocol = writer._protocol  # type: ignore[attr-defined]
+                new_transport = await loop.start_tls(
+                    writer.transport,
+                    protocol,
+                    self._ssl_ctx,
+                    server_side=True,
+                )
+                writer._transport = new_transport  # type: ignore[attr-defined]
+                protocol._replace_writer(writer)
                 backoff = 1.0
                 await self._handle_mtls_connection(reader, writer)
                 writer = None  # closed by _handle_mtls_connection
