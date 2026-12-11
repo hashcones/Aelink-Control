@@ -1,4 +1,4 @@
-"""AegisLink PC Companion Daemon: TLS 1.3 mTLS server, stream multiplexer, ADB proxy, and local IPC."""
+"""AegisLink PC Companion Daemon: TLS 1.3 mTLS server, config sync, relay client, ADB proxy, IPC."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ import json
 import logging
 import os
 import secrets
-import socket
+import ssl
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import PROTOCOL_VERSION
+from .config import ConfigValidationError, PCConfig
 from .input_backend import InputBackend, InputSecurityError, create_default_input_backend
 from .pki import PKIManager, cert_fingerprint_sha256
 from .protocol import Frame, FrameType, MuxWriter, ProtocolError, read_frame
@@ -26,11 +27,14 @@ LOG = logging.getLogger("aegislink.daemon")
 class AuditLogger:
     """Append-only JSONL security audit log for connections, scrcpy sessions, and PC actions."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, config: PCConfig) -> None:
         self.path = path
+        self.config = config
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def log(self, event: str, **fields: Any) -> None:
+        if not self.config.audit_logging_enabled:
+            return
         record = {
             "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "event": event,
@@ -60,7 +64,9 @@ class PhoneSession:
         writer: asyncio.StreamWriter,
         input_backend: InputBackend,
         audit: AuditLogger,
-        pc_name: str,
+        config: PCConfig,
+        state_dir: Path,
+        on_config_updated: Any = None,
     ) -> None:
         self.fingerprint = fingerprint
         self.device_name = device_name
@@ -68,7 +74,9 @@ class PhoneSession:
         self.mux_writer = MuxWriter(writer)
         self.input_backend = input_backend
         self.audit = audit
-        self.pc_name = pc_name
+        self.config = config
+        self.state_dir = state_dir
+        self._on_config_updated = on_config_updated
         self.connected_at = time.time()
         self.last_seen = time.time()
         self.status: dict[str, Any] = {
@@ -167,12 +175,92 @@ class PhoneSession:
                     Frame.ctrl_json(
                         {
                             "type": "hello_ack",
-                            "pc_name": self.pc_name,
+                            "pc_name": self.config.pc_name,
                             "protocol": PROTOCOL_VERSION,
                             "allowed_actions": sorted(self.input_backend.allowed_actions.keys()),
+                            "pc_config": self.config.to_remote_view(),
                         }
                     )
                 )
+            return
+
+        if msg_type == "get_pc_config":
+            await self.mux_writer.write_frame(
+                Frame.ctrl_json(
+                    {
+                        "type": "pc_config",
+                        "id": req_id,
+                        "ok": True,
+                        "config": self.config.to_remote_view(),
+                    }
+                )
+            )
+            return
+
+        if msg_type == "update_pc_config":
+            patch = msg.get("config", {})
+            try:
+                self.config.apply_remote_patch(patch)
+                self.config.save(self.state_dir)
+                if self._on_config_updated:
+                    self._on_config_updated()
+                self.audit.log(
+                    "pc_config_updated",
+                    fp=self.fingerprint[:12],
+                    keys=sorted(patch.keys()) if isinstance(patch, dict) else [],
+                )
+                await self.mux_writer.write_frame(
+                    Frame.ctrl_json(
+                        {
+                            "type": "pc_config",
+                            "id": req_id,
+                            "ok": True,
+                            "config": self.config.to_remote_view(),
+                        }
+                    )
+                )
+            except (ConfigValidationError, ValueError, TypeError) as exc:
+                self.audit.log("pc_config_rejected", fp=self.fingerprint[:12], error=str(exc))
+                await self.mux_writer.write_frame(
+                    Frame.ctrl_json(
+                        {
+                            "type": "pc_config",
+                            "id": req_id,
+                            "ok": False,
+                            "error": str(exc),
+                        }
+                    )
+                )
+            return
+
+        # Enforce runtime PC control toggles live
+        if msg_type in ("mouse_move", "mouse_click", "mouse_scroll", "key_event", "text_input", "pc_action"):
+            if not self.config.input_enabled:
+                self.audit.log("pc_control_paused", fp=self.fingerprint[:12], msg_type=msg_type)
+                await self.mux_writer.write_frame(
+                    Frame.ctrl_json(
+                        {
+                            "type": "action_result",
+                            "id": req_id,
+                            "ok": False,
+                            "error": "PC remote input is currently paused in configuration",
+                        }
+                    )
+                )
+                return
+
+        if msg_type in ("clipboard_set", "clipboard_get") and not self.config.clipboard_sync_enabled:
+            self.audit.log("clipboard_disabled", fp=self.fingerprint[:12], msg_type=msg_type)
+            await self.mux_writer.write_frame(
+                Frame.ctrl_json(
+                    {
+                        "type": "action_result",
+                        "id": req_id,
+                        "ok": False,
+                        "error": "Clipboard sync is disabled in configuration",
+                    }
+                )
+            )
             return
 
         try:
@@ -279,39 +367,50 @@ class PhoneSession:
 
 
 class AegisLinkServer:
-    """Main PC companion server handling mTLS phone sessions and authenticated local IPC."""
+    """Main PC companion server handling mTLS phone sessions, optional relay client, and local IPC."""
 
     def __init__(
         self,
         pki: PKIManager,
-        bind_host: str = "0.0.0.0",
-        port: int = 8443,
-        ipc_port: int = 18443,
+        bind_host: str | None = None,
+        port: int | None = None,
+        ipc_port: int | None = None,
         input_backend: InputBackend | None = None,
         pc_name: str | None = None,
+        config: PCConfig | None = None,
     ) -> None:
         self.pki = pki
-        self.bind_host = bind_host
-        self.port = port
-        self.ipc_port = ipc_port
-        self.pc_name = pc_name or socket.gethostname() or "AegisLink-PC"
-        self.input_backend = input_backend or create_default_input_backend()
-        self.audit = AuditLogger(pki.state_dir / "audit.jsonl")
+        self.config = config or PCConfig.load(pki.state_dir)
+        if pc_name:
+            self.config.pc_name = pc_name
+        self.bind_host = bind_host if bind_host is not None else self.config.bind_host
+        self.port = port if port is not None else self.config.port
+        self.ipc_port = ipc_port if ipc_port is not None else self.config.ipc_port
+        self.pc_name = self.config.pc_name
+        self.input_backend = input_backend or create_default_input_backend(
+            dry_run=self.config.dry_run,
+            allowed_actions=self.config.allowed_actions,
+        )
+        self.audit = AuditLogger(pki.state_dir / "audit.jsonl", self.config)
         self.sessions: dict[str, PhoneSession] = {}
         self._tls_server: asyncio.AbstractServer | None = None
         self._ipc_server: asyncio.AbstractServer | None = None
+        self._relay_task: asyncio.Task[None] | None = None
         self._ipc_token = secrets.token_hex(24)
         self._ipc_meta_path = pki.state_dir / "daemon.ipc.json"
-        self.bound_port: int = port
-        self.bound_ipc_port: int = ipc_port
+        self.bound_port: int = self.port
+        self.bound_ipc_port: int = self.ipc_port
+        self._ssl_ctx: ssl.SSLContext | None = None
+        self._stopping = False
 
     async def start(self) -> None:
-        ssl_ctx = self.pki.create_server_ssl_context(require_client_cert=True)
+        self._stopping = False
+        self._ssl_ctx = self.pki.create_server_ssl_context(require_client_cert=True)
         self._tls_server = await asyncio.start_server(
             self._handle_mtls_connection,
             host=self.bind_host,
             port=self.port,
-            ssl=ssl_ctx,
+            ssl=self._ssl_ctx,
             limit=131072,
         )
         self.bound_port = self._tls_server.sockets[0].getsockname()[1]
@@ -324,7 +423,58 @@ class AegisLinkServer:
         )
         self.bound_ipc_port = self._ipc_server.sockets[0].getsockname()[1]
         self._write_ipc_meta()
+        self._sync_relay_task()
         self.audit.log("daemon_started", port=self.bound_port, ipc_port=self.bound_ipc_port)
+
+    def _on_config_updated(self) -> None:
+        self.pc_name = self.config.pc_name
+        self._sync_relay_task()
+
+    def _sync_relay_task(self) -> None:
+        rel = self.config.relay
+        should_run = rel.enabled and bool(rel.host) and len(rel.room) >= 32 and not self._stopping
+        if self._relay_task is not None:
+            self._relay_task.cancel()
+            self._relay_task = None
+        if should_run:
+            self._relay_task = asyncio.create_task(self._relay_loop())
+
+    async def _relay_loop(self) -> None:
+        """Maintains a zero-knowledge relay rendezvous; upgrades matched pipe to TLS 1.3 mTLS."""
+        backoff = 1.0
+        while not self._stopping and self.config.relay.enabled:
+            rel = self.config.relay
+            if not rel.host or len(rel.room) < 32:
+                return
+            writer: asyncio.StreamWriter | None = None
+            try:
+                reader, writer = await asyncio.open_connection(rel.host, rel.port)
+                hello = json.dumps({"role": "pc", "room": rel.room}) + "\n"
+                writer.write(hello.encode("utf-8"))
+                await writer.drain()
+                resp_line = await asyncio.wait_for(reader.readline(), timeout=125.0)
+                if not resp_line:
+                    raise OSError("Relay closed before pairing")
+                resp = json.loads(resp_line.decode("utf-8"))
+                if not resp.get("ok"):
+                    raise OSError(resp.get("error", "Relay pairing failed"))
+
+                # Upgrade the opaque relayed TCP pipe to server-side TLS 1.3 mTLS!
+                assert self._ssl_ctx is not None
+                await writer.start_tls(self._ssl_ctx)
+                backoff = 1.0
+                await self._handle_mtls_connection(reader, writer)
+                writer = None  # closed by _handle_mtls_connection
+            except asyncio.CancelledError:
+                if writer is not None:
+                    writer.close()
+                raise
+            except Exception as exc:
+                LOG.debug("Relay reconnect in %.1fs: %s", backoff, exc)
+                if writer is not None:
+                    writer.close()
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 20.0)
 
     def _write_ipc_meta(self) -> None:
         self._ipc_meta_path.parent.mkdir(parents=True, exist_ok=True)
@@ -346,6 +496,14 @@ class AegisLinkServer:
             pass
 
     async def stop(self) -> None:
+        self._stopping = True
+        if self._relay_task is not None:
+            self._relay_task.cancel()
+            try:
+                await self._relay_task
+            except asyncio.CancelledError:
+                pass
+            self._relay_task = None
         for sess in list(self.sessions.values()):
             await sess.close()
         self.sessions.clear()
@@ -400,7 +558,9 @@ class AegisLinkServer:
             writer=writer,
             input_backend=self.input_backend,
             audit=self.audit,
-            pc_name=self.pc_name,
+            config=self.config,
+            state_dir=self.pki.state_dir,
+            on_config_updated=self._on_config_updated,
         )
         self.sessions[fp] = session
         LOG.info("Phone connected: %s (%s) from %s", device_name, fp[:12], peer_addr)
@@ -458,8 +618,9 @@ class AegisLinkServer:
         if cmd == "status":
             return {
                 "ok": True,
-                "pc_name": self.pc_name,
+                "pc_name": self.config.pc_name,
                 "port": self.bound_port,
+                "config": self.config.to_remote_view(),
                 "connected_devices": [s.summary() for s in self.sessions.values()],
             }
 
@@ -479,6 +640,7 @@ class AegisLinkServer:
                 "local_port": bound,
                 "device_name": sess.device_name,
                 "fingerprint": sess.fingerprint,
+                "scrcpy_defaults": self.config.scrcpy_defaults.to_dict(),
             }
 
         if cmd == "close_adb_proxy":

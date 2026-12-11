@@ -8,9 +8,9 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Any
 
 from . import __version__
+from .config import PCConfig
 from .daemon import AegisLinkServer, send_ipc_request
 from .input_backend import create_default_input_backend
 from .pairing import PairingServer
@@ -19,19 +19,6 @@ from .relay import ZeroKnowledgeRelay
 from .scrcpy_bridge import launch_remote_scrcpy
 
 DEFAULT_STATE_DIR = Path.home() / ".aegislink"
-
-
-def _load_allowed_actions(state_dir: Path) -> dict[str, list[str]]:
-    cfg_path = state_dir / "config.json"
-    if not cfg_path.exists():
-        return {}
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    raw = data.get("allowed_actions", {})
-    return {
-        str(k): [str(arg) for arg in v]
-        for k, v in raw.items()
-        if isinstance(v, list) and v
-    }
 
 
 def _print_qr_if_available(uri: str) -> None:
@@ -49,21 +36,11 @@ def _print_qr_if_available(uri: str) -> None:
 def cmd_init(args: argparse.Namespace) -> int:
     pki = PKIManager(Path(args.state_dir))
     info = pki.init_pki(pc_name=args.name, extra_hosts=args.san, force=args.force)
-    cfg_path = pki.state_dir / "config.json"
-    if not cfg_path.exists():
-        cfg_path.write_text(
-            json.dumps(
-                {
-                    "allowed_actions": {
-                        "lock_demo_echo": ["echo", "AegisLink allowlisted action works"]
-                    }
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-    print(f"AegisLink PKI ready in {pki.state_dir}")
+    cfg = PCConfig.load(pki.state_dir)
+    if args.name:
+        cfg.pc_name = args.name
+    cfg.save(pki.state_dir)
+    print(f"AegisLink PKI & config ready in {pki.state_dir}")
     print(f"  CA SHA-256:     {info['ca_fingerprint']}")
     print(f"  Server SHA-256: {info['server_fingerprint']}")
     return 0
@@ -74,15 +51,16 @@ def cmd_pair(args: argparse.Namespace) -> int:
     if not pki.is_initialized():
         print("PKI not initialized yet — initializing automatically...")
         pki.init_pki(pc_name=args.name)
+    cfg = PCConfig.load(pki.state_dir)
 
     async def _run() -> int:
         server = PairingServer(
             pki=pki,
             bind_host=args.bind,
             pair_port=args.pair_port,
-            tunnel_port=args.port,
+            tunnel_port=args.port or cfg.port,
             advertise_host=args.host,
-            pc_name=args.name,
+            pc_name=args.name or cfg.pc_name,
             ttl_seconds=args.ttl,
         )
         session = await server.start()
@@ -108,25 +86,34 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print("PKI not initialized. Run `aegislink init` first.", file=sys.stderr)
         return 1
 
-    allowed = _load_allowed_actions(pki.state_dir)
-    backend = create_default_input_backend(dry_run=args.dry_run, allowed_actions=allowed)
+    cfg = PCConfig.load(pki.state_dir)
+    if args.name:
+        cfg.pc_name = args.name
+    if args.dry_run:
+        cfg.dry_run = True
+
+    backend = create_default_input_backend(
+        dry_run=cfg.dry_run,
+        allowed_actions=cfg.allowed_actions,
+    )
     server = AegisLinkServer(
         pki=pki,
-        bind_host=args.bind,
-        port=args.port,
-        ipc_port=args.ipc_port,
+        bind_host=args.bind or cfg.bind_host,
+        port=args.port if args.port is not None else cfg.port,
+        ipc_port=args.ipc_port if args.ipc_port is not None else cfg.ipc_port,
         input_backend=backend,
-        pc_name=args.name,
+        config=cfg,
     )
 
     async def _run() -> None:
         await server.start()
         print(
-            f"[AegisLink v{__version__}] Listening for mTLS phones on {args.bind}:{server.bound_port}"
+            f"[AegisLink v{__version__}] Listening for mTLS phones on {server.bind_host}:{server.bound_port}"
         )
         print(f"  CA SHA-256:  {pki.ca_fingerprint()[:16]}...")
         print(f"  IPC Control: 127.0.0.1:{server.bound_ipc_port}")
-        print(f"  Dry-run:     {args.dry_run}")
+        print(f"  Relay Mode:  {'ON -> ' + cfg.relay.host if cfg.relay.enabled else 'OFF (Direct)'}")
+        print(f"  Dry-run:     {cfg.dry_run}")
         try:
             await asyncio.Event().wait()
         finally:
@@ -186,6 +173,7 @@ def cmd_scrcpy(args: argparse.Namespace) -> int:
         stay_awake=args.stay_awake,
         max_size=args.max_size,
         bit_rate=args.bit_rate,
+        max_fps=args.max_fps,
         extra_scrcpy_args=args.scrcpy_args,
     )
 
@@ -215,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--state-dir",
         default=str(DEFAULT_STATE_DIR),
-        help="Directory for PKI keys, trusted devices, and audit logs (default: ~/.aegislink)",
+        help="Directory for PKI keys, trusted devices, config, and audit logs (default: ~/.aegislink)",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -229,21 +217,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_pair = sub.add_parser("pair", help="Start a one-time TLS pairing session for a new Android phone")
     p_pair.add_argument("--bind", default="0.0.0.0")
     p_pair.add_argument("--host", help="Host/IP advertised to the Android app (LAN or Tailscale IP)")
-    p_pair.add_argument("--port", type=int, default=8443, help="Main mTLS daemon port")
+    p_pair.add_argument("--port", type=int, default=None, help="Main mTLS daemon port")
     p_pair.add_argument("--pair-port", type=int, default=8444, help="Ephemeral pairing port")
     p_pair.add_argument("--ttl", type=int, default=300, help="Pairing token TTL in seconds")
     p_pair.add_argument("--name", help="Friendly PC name")
     p_pair.set_defaults(func=cmd_pair)
 
     p_serve = sub.add_parser("serve", help="Run the persistent mTLS daemon")
-    p_serve.add_argument("--bind", default="0.0.0.0")
-    p_serve.add_argument("--port", type=int, default=8443)
-    p_serve.add_argument("--ipc-port", type=int, default=18443)
+    p_serve.add_argument("--bind", default=None)
+    p_serve.add_argument("--port", type=int, default=None)
+    p_serve.add_argument("--ipc-port", type=int, default=None)
     p_serve.add_argument("--name", help="Friendly PC name")
     p_serve.add_argument("--dry-run", action="store_true", help="Log PC control inputs without sending OS events")
     p_serve.set_defaults(func=cmd_serve)
 
-    p_status = sub.add_parser("status", help="Show connected phones and ADB tunnel status")
+    p_status = sub.add_parser("status", help="Show connected phones, synced config, and ADB tunnel status")
     p_status.set_defaults(func=cmd_status)
 
     p_dev = sub.add_parser("devices", help="List paired Android devices")
@@ -257,10 +245,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--device", help="Device name or fingerprint prefix")
     p_sc.add_argument("--adb-port", type=int, help="Override remote ADB loopback port on phone")
     p_sc.add_argument("--local-port", type=int, default=0, help="Local 127.0.0.1 proxy port (0 = auto)")
-    p_sc.add_argument("--turn-screen-off", action="store_true", help="Privacy mode: keep phone screen off")
-    p_sc.add_argument("--stay-awake", action="store_true", help="Prevent phone sleep while connected")
-    p_sc.add_argument("--max-size", type=int, default=1280)
-    p_sc.add_argument("--bit-rate", default="4M")
+    p_sc.add_argument(
+        "--turn-screen-off",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Privacy mode: keep phone screen off (defaults to synced app/PC config)",
+    )
+    p_sc.add_argument(
+        "--stay-awake",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Prevent phone sleep while connected (defaults to synced app/PC config)",
+    )
+    p_sc.add_argument("--max-size", type=int, default=None, help="Max scrcpy video dimension (0 = native)")
+    p_sc.add_argument("--bit-rate", default=None, help="scrcpy video bit-rate (e.g. 4M, 8M)")
+    p_sc.add_argument("--max-fps", type=int, default=None, help="scrcpy max FPS (0 = unlimited)")
     p_sc.add_argument("scrcpy_args", nargs="*", help="Additional arguments passed to scrcpy")
     p_sc.set_defaults(func=cmd_scrcpy)
 

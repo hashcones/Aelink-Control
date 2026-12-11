@@ -16,13 +16,18 @@ def launch_remote_scrcpy(
     device: str | None = None,
     remote_adb_port: int | None = None,
     local_port: int = 0,
-    turn_screen_off: bool = False,
-    stay_awake: bool = False,
-    max_size: int = 1280,
-    bit_rate: str = "4M",
+    turn_screen_off: bool | None = None,
+    stay_awake: bool | None = None,
+    max_size: int | None = None,
+    bit_rate: str | None = None,
+    max_fps: int | None = None,
     extra_scrcpy_args: list[str] | None = None,
 ) -> int:
-    """Open an encrypted loopback ADB proxy, connect adb, launch scrcpy, and clean up on exit."""
+    """Open an encrypted loopback ADB proxy, connect adb, launch scrcpy, and clean up on exit.
+
+    Any unset option falls back to the synced `scrcpy_defaults` configured from the Android app
+    or ~/.aegislink/config.json.
+    """
     adb_bin = shutil.which("adb")
     scrcpy_bin = shutil.which("scrcpy")
     if not adb_bin:
@@ -44,13 +49,19 @@ def launch_remote_scrcpy(
     if not resp.get("ok"):
         raise RuntimeError(f"Failed to open encrypted ADB tunnel: {resp.get('error')}")
 
+    defaults = resp.get("scrcpy_defaults", {})
+    eff_turn_off = defaults.get("turn_screen_off", True) if turn_screen_off is None else turn_screen_off
+    eff_stay_awake = defaults.get("stay_awake", True) if stay_awake is None else stay_awake
+    eff_max_size = defaults.get("max_size", 1280) if max_size is None else max_size
+    eff_bit_rate = defaults.get("bit_rate", "4M") if bit_rate is None else bit_rate
+    eff_max_fps = defaults.get("max_fps", 60) if max_fps is None else max_fps
+
     target_addr = f"127.0.0.1:{resp['local_port']}"
     bound_port = int(resp["local_port"])
     dev_fp = resp["fingerprint"]
     print(f"[AegisLink] Encrypted ADB tunnel open -> {target_addr} ({resp['device_name']})")
 
     try:
-        # Connect local adb server through the encrypted mTLS loopback proxy
         connect_proc = subprocess.run(
             [adb_bin, "connect", target_addr],
             capture_output=True,
@@ -61,23 +72,24 @@ def launch_remote_scrcpy(
         if connect_proc.returncode != 0:
             return connect_proc.returncode
 
-        # Small settle delay for adbd transport handshake over remote WAN/cellular
         time.sleep(0.5)
 
         cmd = [
             scrcpy_bin,
             "-s",
             target_addr,
-            "--max-size",
-            str(max_size),
             "--video-bit-rate",
-            bit_rate,
+            str(eff_bit_rate),
             "--window-title",
             f"AegisLink (mTLS) — {resp['device_name']}",
         ]
-        if turn_screen_off:
+        if int(eff_max_size) > 0:
+            cmd.extend(["--max-size", str(eff_max_size)])
+        if int(eff_max_fps) > 0:
+            cmd.extend(["--max-fps", str(eff_max_fps)])
+        if eff_turn_off:
             cmd.append("--turn-screen-off")
-        if stay_awake:
+        if eff_stay_awake:
             cmd.append("--stay-awake")
         if extra_scrcpy_args:
             cmd.extend(extra_scrcpy_args)
