@@ -15,6 +15,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import dev.aegislink.app.adb.AdbPortDiscoverer
+import dev.aegislink.app.crypto.AppConfig
 import dev.aegislink.app.crypto.SecureVault
 import dev.aegislink.app.protocol.AegisMux
 import dev.aegislink.app.ui.MainActivity
@@ -32,8 +33,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.DataInputStream
 import java.io.IOException
+import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
@@ -47,25 +50,73 @@ enum class ConnectionState {
     ERROR,
 }
 
+data class RemotePcConfig(
+    val pcName: String = "",
+    val inputEnabled: Boolean = true,
+    val clipboardSyncEnabled: Boolean = true,
+    val dryRun: Boolean = false,
+    val auditLoggingEnabled: Boolean = true,
+    val scrcpyTurnScreenOff: Boolean = true,
+    val scrcpyStayAwake: Boolean = true,
+    val scrcpyMaxSize: Int = 1280,
+    val scrcpyBitRate: String = "4M",
+    val scrcpyMaxFps: Int = 60,
+    val relayEnabled: Boolean = false,
+    val relayHost: String = "",
+    val relayPort: Int = 8445,
+    val relayRoom: String = "",
+    val allowedActions: List<String> = emptyList(),
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): RemotePcConfig {
+            val sc = obj.optJSONObject("scrcpy_defaults") ?: JSONObject()
+            val rel = obj.optJSONObject("relay") ?: JSONObject()
+            val actions = mutableListOf<String>()
+            val arr = obj.optJSONArray("allowed_actions")
+            if (arr != null) {
+                for (i in 0 until arr.length()) actions.add(arr.optString(i))
+            }
+            return RemotePcConfig(
+                pcName = obj.optString("pc_name", ""),
+                inputEnabled = obj.optBoolean("input_enabled", true),
+                clipboardSyncEnabled = obj.optBoolean("clipboard_sync_enabled", true),
+                dryRun = obj.optBoolean("dry_run", false),
+                auditLoggingEnabled = obj.optBoolean("audit_logging_enabled", true),
+                scrcpyTurnScreenOff = sc.optBoolean("turn_screen_off", true),
+                scrcpyStayAwake = sc.optBoolean("stay_awake", true),
+                scrcpyMaxSize = sc.optInt("max_size", 1280),
+                scrcpyBitRate = sc.optString("bit_rate", "4M"),
+                scrcpyMaxFps = sc.optInt("max_fps", 60),
+                relayEnabled = rel.optBoolean("enabled", false),
+                relayHost = rel.optString("host", ""),
+                relayPort = rel.optInt("port", 8445),
+                relayRoom = rel.optString("room", ""),
+                allowedActions = actions,
+            )
+        }
+    }
+}
+
 data class TunnelUiState(
     val connectionState: ConnectionState = ConnectionState.STOPPED,
     val pcName: String = "",
     val statusDetail: String = "Tunnel stopped",
+    val transportLabel: String = "Direct TLS 1.3 mTLS",
     val adbPort: Int = 5555,
     val adbReady: Boolean = false,
     val activeScrcpyStreams: Int = 0,
     val allowedPcActions: List<String> = emptyList(),
+    val pcConfig: RemotePcConfig? = null,
+    val lastConfigStatus: String? = null,
     val lastError: String? = null,
 )
 
 /**
- * Persistent Foreground Service maintaining a TLS 1.3 mTLS session to the PC companion.
+ * Persistent Foreground Service maintaining a TLS 1.3 mTLS session to the PC companion
+ * (either directly over LAN/Tailscale/WireGuard or through the optional zero-knowledge relay).
  *
- * Designed specifically to keep working reliably while the screen is OFF and the phone is LOCKED:
- *  - Runs as a Foreground Service with a live Kill-Switch notification action
- *  - Holds a PARTIAL_WAKE_LOCK & WifiLock while active
- *  - Automatically reconnects with exponential backoff across Wi-Fi / cellular transitions
- *  - Accepts PC-initiated STREAM_OPEN("adb") requests and forwards STRICTLY to 127.0.0.1
+ * Respects all user-configurable options from SecureVault and syncs safe PC configuration
+ * bidirectionally over encrypted Channel 0 JSON-RPC.
  */
 class AegisTunnelService : Service() {
 
@@ -95,9 +146,16 @@ class AegisTunnelService : Service() {
                 stopTunnelAndSelf()
                 return START_NOT_STICKY
             }
+            ACTION_RECONNECT -> {
+                startForeground(NOTIFICATION_ID, buildNotification("Reconnecting with new settings..."))
+                syncLocks(vault.loadAppConfig())
+                tunnelJob?.cancel()
+                closeActiveConnection()
+                startTunnelLoop()
+            }
             ACTION_START, null -> {
                 startForeground(NOTIFICATION_ID, buildNotification("Connecting via TLS 1.3 mTLS..."))
-                acquireLocks()
+                syncLocks(vault.loadAppConfig())
                 startTunnelLoop()
             }
         }
@@ -131,9 +189,12 @@ class AegisTunnelService : Service() {
     private fun startTunnelLoop() {
         if (tunnelJob?.isActive == true) return
         tunnelJob = serviceScope.launch {
-            var backoffMs = 2000L
+            var backoffMs = vault.loadAppConfig().reconnectMinSec * 1000L
             while (isActive) {
                 val profile = vault.loadProfile()
+                val cfg = vault.loadAppConfig()
+                syncLocks(cfg)
+
                 if (profile == null) {
                     _state.update {
                         it.copy(
@@ -145,19 +206,26 @@ class AegisTunnelService : Service() {
                     break
                 }
 
+                val transportLabel = if (cfg.useRelay && cfg.relayHost.isNotBlank() && cfg.relayRoom.length >= 32) {
+                    "Zero-Knowledge Relay (mTLS)"
+                } else {
+                    "Direct TLS 1.3 mTLS"
+                }
+
                 _state.update {
                     it.copy(
                         connectionState = ConnectionState.CONNECTING,
                         pcName = profile.pcName,
-                        statusDetail = "Connecting to ${profile.host}:${profile.port}...",
+                        transportLabel = transportLabel,
+                        statusDetail = "Connecting via $transportLabel...",
                         lastError = null,
                     )
                 }
                 updateNotification("Connecting to ${profile.pcName}...")
 
                 try {
-                    runSingleSession(profile.host, profile.port, profile.pcName)
-                    backoffMs = 2000L
+                    runSingleSession(profile.host, profile.port, profile.pcName, cfg, transportLabel)
+                    backoffMs = cfg.reconnectMinSec * 1000L
                 } catch (e: Exception) {
                     val msg = e.message ?: e.javaClass.simpleName
                     _state.update {
@@ -175,31 +243,70 @@ class AegisTunnelService : Service() {
 
                 if (!isActive) break
                 delay(backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+                val maxBackoffMs = cfg.reconnectMaxSec * 1000L
+                backoffMs = (backoffMs * 2).coerceAtMost(maxBackoffMs)
             }
         }
     }
 
-    private suspend fun runSingleSession(host: String, port: Int, pcName: String) {
+    private fun openTlsSocket(host: String, port: Int, cfg: AppConfig): SSLSocket {
         val sslCtx = vault.createMtlsSslContext()
-        val tlsSocket = sslCtx.socketFactory.createSocket() as SSLSocket
-        SecureVault.enforceTls13(tlsSocket)
-        tlsSocket.keepAlive = true
-        tlsSocket.connect(InetSocketAddress(host, port), 10_000)
-        tlsSocket.startHandshake()
+        if (cfg.useRelay && cfg.relayHost.isNotBlank() && cfg.relayRoom.length >= 32) {
+            // 1. Connect plain TCP to zero-knowledge relay and match room
+            val raw = Socket()
+            raw.keepAlive = true
+            raw.connect(InetSocketAddress(cfg.relayHost, cfg.relayPort), 10_000)
+            raw.soTimeout = 30_000
+            val joinJson = JSONObject()
+                .put("role", "phone")
+                .put("room", cfg.relayRoom)
+                .toString() + "\n"
+            raw.outputStream.write(joinJson.toByteArray(Charsets.UTF_8))
+            raw.outputStream.flush()
+            val respLine = BufferedReader(InputStreamReader(raw.inputStream, Charsets.UTF_8)).readLine()
+                ?: throw IOException("Relay closed before pairing")
+            val resp = JSONObject(respLine)
+            if (!resp.optBoolean("ok", false)) {
+                raw.close()
+                throw IOException(resp.optString("error", "Relay pairing rejected"))
+            }
+            raw.soTimeout = 0
+            // 2. Upgrade the opaque relayed TCP pipe to end-to-end TLS 1.3 mTLS!
+            val tlsSocket = sslCtx.socketFactory.createSocket(raw, host, port, true) as SSLSocket
+            SecureVault.enforceTls13(tlsSocket)
+            tlsSocket.startHandshake()
+            return tlsSocket
+        } else {
+            val tlsSocket = sslCtx.socketFactory.createSocket() as SSLSocket
+            SecureVault.enforceTls13(tlsSocket)
+            tlsSocket.keepAlive = true
+            tlsSocket.connect(InetSocketAddress(host, port), 10_000)
+            tlsSocket.startHandshake()
+            return tlsSocket
+        }
+    }
 
+    private suspend fun runSingleSession(
+        host: String,
+        port: Int,
+        pcName: String,
+        cfg: AppConfig,
+        transportLabel: String,
+    ) {
+        val tlsSocket = openTlsSocket(host, port, cfg)
         currentSocket = tlsSocket
         val writer = AegisMux.SynchronizedWriter(tlsSocket.outputStream)
         currentWriter = writer
         val reader = DataInputStream(tlsSocket.inputStream)
 
-        val adbPort = vault.configuredAdbPort
+        val adbPort = cfg.configuredAdbPort
         val adbReady = adbDiscoverer.isLoopbackPortOpen(adbPort)
         _state.update {
             it.copy(
                 connectionState = ConnectionState.CONNECTED,
                 pcName = pcName,
-                statusDetail = "Connected (TLS 1.3 mTLS)",
+                transportLabel = transportLabel,
+                statusDetail = "Connected ($transportLabel)",
                 adbPort = adbPort,
                 adbReady = adbReady,
                 lastError = null,
@@ -210,10 +317,11 @@ class AegisTunnelService : Service() {
         // Send initial HELLO with device lock & ADB readiness telemetry
         writer.writeFrame(AegisMux.Frame.ctrlJson(buildStatusJson("hello", adbPort, adbReady)))
 
-        // Background heartbeat & periodic status sync (keeps NAT/cellular pinhole open while locked)
+        // Configurable heartbeat & status sync
         val heartbeatJob = serviceScope.launch {
             while (isActive) {
-                delay(20_000L)
+                val intervalMs = vault.loadAppConfig().heartbeatIntervalSec * 1000L
+                delay(intervalMs)
                 runCatching {
                     writer.writeFrame(AegisMux.Frame.ping())
                     val curPort = vault.configuredAdbPort
@@ -267,15 +375,35 @@ class AegisTunnelService : Service() {
                 val actions = mutableListOf<String>()
                 val arr: JSONArray? = json.optJSONArray("allowed_actions")
                 if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        actions.add(arr.optString(i))
-                    }
+                    for (i in 0 until arr.length()) actions.add(arr.optString(i))
                 }
+                val pcCfgObj = json.optJSONObject("pc_config")
+                val parsedPcCfg = pcCfgObj?.let { RemotePcConfig.fromJson(it) }
                 _state.update {
                     it.copy(
                         pcName = json.optString("pc_name", it.pcName),
                         allowedPcActions = actions,
+                        pcConfig = parsedPcCfg ?: it.pcConfig,
                     )
+                }
+            }
+            "pc_config" -> {
+                val ok = json.optBoolean("ok", false)
+                if (ok) {
+                    val cfgObj = json.optJSONObject("config")
+                    val parsed = cfgObj?.let { RemotePcConfig.fromJson(it) }
+                    _state.update {
+                        it.copy(
+                            pcName = parsed?.pcName?.ifBlank { it.pcName } ?: it.pcName,
+                            allowedPcActions = parsed?.allowedActions ?: it.allowedPcActions,
+                            pcConfig = parsed ?: it.pcConfig,
+                            lastConfigStatus = "PC configuration synced",
+                        )
+                    }
+                } else {
+                    _state.update {
+                        it.copy(lastConfigStatus = "PC rejected config: ${json.optString("error", "unknown")}")
+                    }
                 }
             }
         }
@@ -288,9 +416,10 @@ class AegisTunnelService : Service() {
         val streamId = frame.streamId
         val req = runCatching { frame.jsonPayload() }.getOrNull()
         val target = req?.optString("target", "") ?: ""
+        val cfg = vault.loadAppConfig()
 
         // Security invariant #1: User must explicitly permit remote scrcpy
-        if (!vault.allowRemoteScrcpy) {
+        if (!cfg.allowRemoteScrcpy) {
             writer.writeFrame(
                 AegisMux.Frame.streamOpenAck(streamId, ok = false, error = "Remote scrcpy disabled on phone")
             )
@@ -305,18 +434,39 @@ class AegisTunnelService : Service() {
             return
         }
 
-        val requestedPort = req?.optInt("port", vault.configuredAdbPort) ?: vault.configuredAdbPort
-        val port = if (requestedPort in 1024..65535) requestedPort else vault.configuredAdbPort
+        val requestedPort = req?.optInt("port", cfg.configuredAdbPort) ?: cfg.configuredAdbPort
+        val initialPort = if (requestedPort in 1024..65535) requestedPort else cfg.configuredAdbPort
 
         serviceScope.launch {
             try {
+                var targetPort = initialPort
+                if (!adbDiscoverer.isLoopbackPortOpen(targetPort)) {
+                    // Optional rooted auto-start if explicitly opted in
+                    if (cfg.rootAutoStartAdb) {
+                        runCatching {
+                            Runtime.getRuntime().exec(
+                                arrayOf("su", "-c", "setprop service.adb.tcp.port 5555 && stop adbd && start adbd")
+                            ).waitFor()
+                            delay(500)
+                            targetPort = 5555
+                        }
+                    }
+                    // Optional Android 11+ Wireless Debugging NSD fallback
+                    if (!adbDiscoverer.isLoopbackPortOpen(targetPort) && cfg.autoDiscoverWirelessAdb) {
+                        adbDiscoverer.discoverWirelessDebugPort()?.let { discovered ->
+                            targetPort = discovered
+                            vault.configuredAdbPort = discovered
+                        }
+                    }
+                }
+
                 // Security invariant #3: Hardcoded loopback 127.0.0.1 ONLY!
                 val localAdbSocket = Socket()
                 localAdbSocket.tcpNoDelay = true
-                localAdbSocket.connect(InetSocketAddress("127.0.0.1", port), 5_000)
+                localAdbSocket.connect(InetSocketAddress("127.0.0.1", targetPort), 5_000)
 
                 activeStreams[streamId] = localAdbSocket
-                _state.update { it.copy(activeScrcpyStreams = activeStreams.size) }
+                _state.update { it.copy(activeScrcpyStreams = activeStreams.size, adbPort = targetPort, adbReady = true) }
                 updateNotification("Remote scrcpy session active (mTLS)")
                 writer.writeFrame(AegisMux.Frame.streamOpenAck(streamId, ok = true))
 
@@ -334,7 +484,7 @@ class AegisTunnelService : Service() {
                             AegisMux.Frame.streamOpenAck(
                                 streamId,
                                 ok = false,
-                                error = "Local ADB 127.0.0.1:$port unreachable: ${e.message}",
+                                error = "Local ADB 127.0.0.1:$initialPort unreachable: ${e.message}",
                             )
                         )
                     }
@@ -395,21 +545,32 @@ class AegisTunnelService : Service() {
             .put("battery", battery)
     }
 
-    private fun acquireLocks() {
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (wakeLock?.isHeld != true) {
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AegisLink::TunnelWakeLock").apply {
-                setReferenceCounted(false)
-                acquire()
+    private fun syncLocks(cfg: AppConfig) {
+        if (cfg.holdWakeLock) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (wakeLock?.isHeld != true) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AegisLink::TunnelWakeLock").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
+        } else {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+            wakeLock = null
         }
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        if (wifiLock?.isHeld != true) {
-            @Suppress("DEPRECATION")
-            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AegisLink::WifiLock")?.apply {
-                setReferenceCounted(false)
-                acquire()
+
+        if (cfg.holdWifiLock) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wifiLock?.isHeld != true) {
+                @Suppress("DEPRECATION")
+                wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AegisLink::WifiLock")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
+        } else {
+            runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+            wifiLock = null
         }
     }
 
@@ -463,6 +624,7 @@ class AegisTunnelService : Service() {
     companion object {
         const val ACTION_START = "dev.aegislink.app.action.START"
         const val ACTION_STOP = "dev.aegislink.app.action.STOP"
+        const val ACTION_RECONNECT = "dev.aegislink.app.action.RECONNECT"
         private const val CHANNEL_ID = "aegislink_tunnel"
         private const val NOTIFICATION_ID = 4201
 
@@ -477,9 +639,26 @@ class AegisTunnelService : Service() {
             context.startForegroundService(intent)
         }
 
+        fun reconnect(context: Context) {
+            val intent = Intent(context, AegisTunnelService::class.java).setAction(ACTION_RECONNECT)
+            context.startForegroundService(intent)
+        }
+
         fun stop(context: Context) {
             val intent = Intent(context, AegisTunnelService::class.java).setAction(ACTION_STOP)
             context.startService(intent)
+        }
+
+        fun requestPcConfig() {
+            activeInstance?.sendControl(JSONObject().put("type", "get_pc_config"))
+        }
+
+        fun updatePcConfig(patch: JSONObject) {
+            activeInstance?.sendControl(
+                JSONObject()
+                    .put("type", "update_pc_config")
+                    .put("config", patch)
+            )
         }
 
         fun sendMouseMove(dx: Int, dy: Int) {

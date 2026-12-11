@@ -42,8 +42,39 @@ data class PairedProfile(
 )
 
 /**
+ * Complete snapshot of all user-configurable Android settings stored encrypted in SecureVault.
+ */
+data class AppConfig(
+    // Connection & transport
+    val host: String = "",
+    val port: Int = 8443,
+    val useRelay: Boolean = false,
+    val relayHost: String = "",
+    val relayPort: Int = 8445,
+    val relayRoom: String = "",
+    val heartbeatIntervalSec: Int = 20,
+    val reconnectMinSec: Int = 2,
+    val reconnectMaxSec: Int = 30,
+    val holdWakeLock: Boolean = true,
+    val holdWifiLock: Boolean = true,
+    // Remote scrcpy & ADB
+    val allowRemoteScrcpy: Boolean = true,
+    val configuredAdbPort: Int = 5555,
+    val autoDiscoverWirelessAdb: Boolean = true,
+    val rootAutoStartAdb: Boolean = false,
+    // Touchpad & input
+    val touchpadSensitivity: Float = 1.4f,
+    val scrollSensitivity: Int = 3,
+    val invertScroll: Boolean = false,
+    val hapticFeedback: Boolean = true,
+    // Security & boot
+    val autoStartOnBoot: Boolean = false,
+    val requireBiometricForControl: Boolean = false,
+)
+
+/**
  * Hardware-backed EncryptedSharedPreferences vault for mTLS client identity, pinned CA,
- * and TLS 1.3 SSLContext construction.
+ * full Android app configuration, and TLS 1.3 SSLContext construction.
  *
  * Uses Device-Protected storage context when Direct Boot is active so the tunnel can
  * auto-start after reboot even before the first unlock (if opted in by the user).
@@ -106,6 +137,60 @@ class SecureVault(context: Context) {
             .apply()
     }
 
+    fun loadAppConfig(): AppConfig = AppConfig(
+        host = prefs.getString(KEY_HOST, "") ?: "",
+        port = prefs.getInt(KEY_PORT, 8443),
+        useRelay = prefs.getBoolean(KEY_USE_RELAY, false),
+        relayHost = prefs.getString(KEY_RELAY_HOST, "") ?: "",
+        relayPort = prefs.getInt(KEY_RELAY_PORT, 8445),
+        relayRoom = prefs.getString(KEY_RELAY_ROOM, "") ?: "",
+        heartbeatIntervalSec = prefs.getInt(KEY_HEARTBEAT_SEC, 20).coerceIn(5, 120),
+        reconnectMinSec = prefs.getInt(KEY_RECONNECT_MIN_SEC, 2).coerceIn(1, 30),
+        reconnectMaxSec = prefs.getInt(KEY_RECONNECT_MAX_SEC, 30).coerceIn(5, 300),
+        holdWakeLock = prefs.getBoolean(KEY_HOLD_WAKE_LOCK, true),
+        holdWifiLock = prefs.getBoolean(KEY_HOLD_WIFI_LOCK, true),
+        allowRemoteScrcpy = prefs.getBoolean(KEY_ALLOW_SCRCPY, true),
+        configuredAdbPort = prefs.getInt(KEY_ADB_PORT, 5555).coerceIn(1024, 65535),
+        autoDiscoverWirelessAdb = prefs.getBoolean(KEY_AUTO_DISCOVER_ADB, true),
+        rootAutoStartAdb = prefs.getBoolean(KEY_ROOT_AUTO_ADB, false),
+        touchpadSensitivity = prefs.getFloat(KEY_TOUCHPAD_SENS, 1.4f).coerceIn(0.5f, 3.5f),
+        scrollSensitivity = prefs.getInt(KEY_SCROLL_SENS, 3).coerceIn(1, 10),
+        invertScroll = prefs.getBoolean(KEY_INVERT_SCROLL, false),
+        hapticFeedback = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true),
+        autoStartOnBoot = prefs.getBoolean(KEY_AUTO_BOOT, false),
+        requireBiometricForControl = prefs.getBoolean(KEY_BIOMETRIC_GATE, false),
+    )
+
+    fun saveAppConfig(cfg: AppConfig) {
+        val safeMin = cfg.reconnectMinSec.coerceIn(1, 30)
+        val safeMax = cfg.reconnectMaxSec.coerceIn(maxOf(5, safeMin), 300)
+        prefs.edit()
+            .apply {
+                if (cfg.host.isNotBlank()) putString(KEY_HOST, cfg.host.trim())
+            }
+            .putInt(KEY_PORT, cfg.port.coerceIn(1, 65535))
+            .putBoolean(KEY_USE_RELAY, cfg.useRelay)
+            .putString(KEY_RELAY_HOST, cfg.relayHost.trim())
+            .putInt(KEY_RELAY_PORT, cfg.relayPort.coerceIn(1, 65535))
+            .putString(KEY_RELAY_ROOM, cfg.relayRoom.trim())
+            .putInt(KEY_HEARTBEAT_SEC, cfg.heartbeatIntervalSec.coerceIn(5, 120))
+            .putInt(KEY_RECONNECT_MIN_SEC, safeMin)
+            .putInt(KEY_RECONNECT_MAX_SEC, safeMax)
+            .putBoolean(KEY_HOLD_WAKE_LOCK, cfg.holdWakeLock)
+            .putBoolean(KEY_HOLD_WIFI_LOCK, cfg.holdWifiLock)
+            .putBoolean(KEY_ALLOW_SCRCPY, cfg.allowRemoteScrcpy)
+            .putInt(KEY_ADB_PORT, cfg.configuredAdbPort.coerceIn(1024, 65535))
+            .putBoolean(KEY_AUTO_DISCOVER_ADB, cfg.autoDiscoverWirelessAdb)
+            .putBoolean(KEY_ROOT_AUTO_ADB, cfg.rootAutoStartAdb)
+            .putFloat(KEY_TOUCHPAD_SENS, cfg.touchpadSensitivity.coerceIn(0.5f, 3.5f))
+            .putInt(KEY_SCROLL_SENS, cfg.scrollSensitivity.coerceIn(1, 10))
+            .putBoolean(KEY_INVERT_SCROLL, cfg.invertScroll)
+            .putBoolean(KEY_HAPTIC_FEEDBACK, cfg.hapticFeedback)
+            .putBoolean(KEY_AUTO_BOOT, cfg.autoStartOnBoot)
+            .putBoolean(KEY_BIOMETRIC_GATE, cfg.requireBiometricForControl)
+            .apply()
+    }
+
     fun wipeAll() {
         prefs.edit().clear().apply()
     }
@@ -126,9 +211,6 @@ class SecureVault(context: Context) {
         get() = prefs.getBoolean(KEY_BIOMETRIC_GATE, false)
         set(value) = prefs.edit().putBoolean(KEY_BIOMETRIC_GATE, value).apply()
 
-    /**
-     * Generates a fresh ECDSA P-256 keypair and PKCS#10 PEM CSR for one-time pairing.
-     */
     fun generateKeyPairAndCsr(deviceName: String): Pair<KeyPair, String> {
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
@@ -145,10 +227,6 @@ class SecureVault(context: Context) {
         return keyPair to sw.toString()
     }
 
-    /**
-     * Builds a TLS 1.3 SSLContext pinned strictly to the expected server SHA-256 fingerprint
-     * (used ONLY during the one-time QR pairing handshake).
-     */
     fun createPairingSslContext(expectedServerSha256: String): SSLContext {
         val expected = expectedServerSha256.lowercase()
         val trustManager = object : X509TrustManager {
@@ -168,10 +246,6 @@ class SecureVault(context: Context) {
         }
     }
 
-    /**
-     * Builds a hardened TLS 1.3 Mutual TLS (mTLS) SSLContext pinning BOTH the local CA
-     * certificate and the PC server's SHA-256 fingerprint.
-     */
     fun createMtlsSslContext(): SSLContext {
         val profile = loadProfile() ?: throw IllegalStateException("Device is not paired")
         val pkcs8Bytes = Base64.decode(
@@ -183,7 +257,6 @@ class SecureVault(context: Context) {
         val caCert = parsePemCertificate(profile.caCertPem)
         val clientCert = parsePemCertificate(profile.clientCertPem)
 
-        // Client identity keystore (mTLS client cert + private key)
         val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
             load(null, null)
             setKeyEntry("client", privateKey, CharArray(0), arrayOf(clientCert, caCert))
@@ -192,7 +265,6 @@ class SecureVault(context: Context) {
             init(keyStore, CharArray(0))
         }
 
-        // Local CA truststore + exact server certificate fingerprint pin
         val trustStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
             load(null, null)
             setCertificateEntry("aegis_ca", caCert)
@@ -236,6 +308,29 @@ class SecureVault(context: Context) {
         private const val KEY_AUTO_BOOT = "auto_boot"
         private const val KEY_ADB_PORT = "adb_port"
         private const val KEY_BIOMETRIC_GATE = "biometric_gate"
+
+        // Extended configurable options
+        private const val KEY_USE_RELAY = "use_relay"
+        private const val KEY_RELAY_HOST = "relay_host"
+        private const val KEY_RELAY_PORT = "relay_port"
+        private const val KEY_RELAY_ROOM = "relay_room"
+        private const val KEY_HEARTBEAT_SEC = "heartbeat_sec"
+        private const val KEY_RECONNECT_MIN_SEC = "reconnect_min_sec"
+        private const val KEY_RECONNECT_MAX_SEC = "reconnect_max_sec"
+        private const val KEY_HOLD_WAKE_LOCK = "hold_wake_lock"
+        private const val KEY_HOLD_WIFI_LOCK = "hold_wifi_lock"
+        private const val KEY_AUTO_DISCOVER_ADB = "auto_discover_adb"
+        private const val KEY_ROOT_AUTO_ADB = "root_auto_adb"
+        private const val KEY_TOUCHPAD_SENS = "touchpad_sens"
+        private const val KEY_SCROLL_SENS = "scroll_sens"
+        private const val KEY_INVERT_SCROLL = "invert_scroll"
+        private const val KEY_HAPTIC_FEEDBACK = "haptic_feedback"
+
+        fun generateRelayRoomToken(): String {
+            val bytes = ByteArray(24) // 48 hex chars (>32 min requirement)
+            SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
 
         fun parsePemCertificate(pem: String): X509Certificate {
             val cf = CertificateFactory.getInstance("X.509")

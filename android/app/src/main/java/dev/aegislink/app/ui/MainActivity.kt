@@ -18,6 +18,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.VolumeDown
@@ -45,6 +48,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -53,6 +58,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -67,20 +73,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import dev.aegislink.app.adb.AdbPortDiscoverer
+import dev.aegislink.app.crypto.AppConfig
 import dev.aegislink.app.crypto.SecureVault
 import dev.aegislink.app.pairing.PairingClient
 import dev.aegislink.app.service.AegisTunnelService
 import dev.aegislink.app.service.ConnectionState
+import dev.aegislink.app.service.RemotePcConfig
 import dev.aegislink.app.service.TunnelUiState
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import kotlin.math.roundToInt
 
 class MainActivity : FragmentActivity() {
@@ -178,8 +189,14 @@ private fun AegisLinkAppScreen(
     initialPairingUri: String?,
 ) {
     val tunnelState by AegisTunnelService.state.collectAsState()
-    var selectedTab by remember { mutableIntStateOf(if (vault.isPaired()) 0 else 2) }
+    var selectedTab by remember { mutableIntStateOf(if (vault.isPaired()) 0 else 3) }
     var isPaired by remember { mutableStateOf(vault.isPaired()) }
+    var appConfig by remember { mutableStateOf(vault.loadAppConfig()) }
+
+    fun persistConfig(updated: AppConfig) {
+        vault.saveAppConfig(updated)
+        appConfig = vault.loadAppConfig()
+    }
 
     Scaffold(
         bottomBar = {
@@ -188,7 +205,7 @@ private fun AegisLinkAppScreen(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Default.Mouse, contentDescription = "PC Remote") },
-                    label = { Text("PC Remote") },
+                    label = { Text("Remote") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
@@ -198,8 +215,19 @@ private fun AegisLinkAppScreen(
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = { Icon(Icons.Default.Security, contentDescription = "Security") },
+                    onClick = {
+                        selectedTab = 2
+                        if (tunnelState.connectionState == ConnectionState.CONNECTED) {
+                            AegisTunnelService.requestPcConfig()
+                        }
+                    },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    icon = { Icon(Icons.Default.Security, contentDescription = "Pairing") },
                     label = { Text("Pairing") },
                 )
             }
@@ -213,20 +241,28 @@ private fun AegisLinkAppScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            TunnelStatusHeader(
-                state = tunnelState,
-                isPaired = isPaired,
-                vault = vault,
-            )
+            TunnelStatusHeader(state = tunnelState, isPaired = isPaired)
 
             when (selectedTab) {
-                0 -> PcRemoteTab(state = tunnelState)
-                1 -> RemoteScrcpyTab(vault = vault, state = tunnelState)
-                2 -> PairingSecurityTab(
+                0 -> PcRemoteTab(state = tunnelState, appConfig = appConfig)
+                1 -> RemoteScrcpyTab(
+                    vault = vault,
+                    state = tunnelState,
+                    appConfig = appConfig,
+                    onConfigChange = ::persistConfig,
+                )
+                2 -> AllSettingsTab(
+                    state = tunnelState,
+                    appConfig = appConfig,
+                    isPaired = isPaired,
+                    onConfigChange = ::persistConfig,
+                )
+                3 -> PairingSecurityTab(
                     vault = vault,
                     initialUri = initialPairingUri,
                     onPairingChanged = { paired ->
                         isPaired = paired
+                        appConfig = vault.loadAppConfig()
                         if (paired) selectedTab = 0
                     },
                 )
@@ -239,7 +275,6 @@ private fun AegisLinkAppScreen(
 private fun TunnelStatusHeader(
     state: TunnelUiState,
     isPaired: Boolean,
-    vault: SecureVault,
 ) {
     val context = LocalContext.current
     val statusColor = when (state.connectionState) {
@@ -254,7 +289,7 @@ private fun TunnelStatusHeader(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(16.dp),
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
@@ -301,11 +336,20 @@ private fun TunnelStatusHeader(
 }
 
 @Composable
-private fun PcRemoteTab(state: TunnelUiState) {
+private fun PcRemoteTab(state: TunnelUiState, appConfig: AppConfig) {
     val connected = state.connectionState == ConnectionState.CONNECTED
+    val haptic = LocalHapticFeedback.current
     var textToSend by remember { mutableStateOf("") }
 
-    // Interactive Touchpad
+    fun maybeHaptic() {
+        if (appConfig.hapticFeedback) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
+    val scrollStep = if (appConfig.invertScroll) -appConfig.scrollSensitivity else appConfig.scrollSensitivity
+
+    // Interactive Touchpad driven by configurable sensitivity & haptics
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
         shape = RoundedCornerShape(16.dp),
@@ -315,20 +359,35 @@ private fun PcRemoteTab(state: TunnelUiState) {
                 .fillMaxWidth()
                 .height(220.dp)
                 .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
-                .pointerInput(connected) {
+                .pointerInput(connected, appConfig.hapticFeedback) {
                     detectTapGestures(
-                        onTap = { if (connected) AegisTunnelService.sendMouseClick("left", "click") },
-                        onDoubleTap = { if (connected) AegisTunnelService.sendMouseClick("left", "double") },
-                        onLongPress = { if (connected) AegisTunnelService.sendMouseClick("right", "click") },
+                        onTap = {
+                            if (connected) {
+                                maybeHaptic()
+                                AegisTunnelService.sendMouseClick("left", "click")
+                            }
+                        },
+                        onDoubleTap = {
+                            if (connected) {
+                                maybeHaptic()
+                                AegisTunnelService.sendMouseClick("left", "double")
+                            }
+                        },
+                        onLongPress = {
+                            if (connected) {
+                                maybeHaptic()
+                                AegisTunnelService.sendMouseClick("right", "click")
+                            }
+                        },
                     )
                 }
-                .pointerInput(connected) {
+                .pointerInput(connected, appConfig.touchpadSensitivity) {
                     detectDragGestures { change, dragAmount ->
                         change.consume()
                         if (connected) {
                             AegisTunnelService.sendMouseMove(
-                                (dragAmount.x * 1.4f).roundToInt(),
-                                (dragAmount.y * 1.4f).roundToInt(),
+                                (dragAmount.x * appConfig.touchpadSensitivity).roundToInt(),
+                                (dragAmount.y * appConfig.touchpadSensitivity).roundToInt(),
                             )
                         }
                     }
@@ -336,38 +395,42 @@ private fun PcRemoteTab(state: TunnelUiState) {
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = if (connected) "Touchpad\nDrag to move • Tap = Left • Long-press = Right" else "Connect tunnel to control PC",
+                text = if (connected) {
+                    "Touchpad (${"%.1f".format(appConfig.touchpadSensitivity)}x)\nDrag to move • Tap = Left • Long-press = Right"
+                } else {
+                    "Connect tunnel to control PC"
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
             )
         }
     }
 
-    // Mouse buttons & scroll
+    // Mouse buttons & configurable scroll
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(
             enabled = connected,
-            onClick = { AegisTunnelService.sendMouseClick("left", "click") },
+            onClick = { maybeHaptic(); AegisTunnelService.sendMouseClick("left", "click") },
             modifier = Modifier.weight(1f),
         ) { Text("Left") }
         OutlinedButton(
             enabled = connected,
-            onClick = { AegisTunnelService.sendMouseScroll(0, 3) },
+            onClick = { maybeHaptic(); AegisTunnelService.sendMouseScroll(0, scrollStep) },
             modifier = Modifier.weight(1f),
         ) { Text("Scroll ▲") }
         OutlinedButton(
             enabled = connected,
-            onClick = { AegisTunnelService.sendMouseScroll(0, -3) },
+            onClick = { maybeHaptic(); AegisTunnelService.sendMouseScroll(0, -scrollStep) },
             modifier = Modifier.weight(1f),
         ) { Text("Scroll ▼") }
         OutlinedButton(
             enabled = connected,
-            onClick = { AegisTunnelService.sendMouseClick("right", "click") },
+            onClick = { maybeHaptic(); AegisTunnelService.sendMouseClick("right", "click") },
             modifier = Modifier.weight(1f),
         ) { Text("Right") }
     }
 
-    // Text input & clipboard
+    // Text input & clipboard push
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -376,17 +439,18 @@ private fun PcRemoteTab(state: TunnelUiState) {
         OutlinedTextField(
             value = textToSend,
             onValueChange = { textToSend = it },
-            label = { Text("Type or paste to PC") },
+            label = { Text("Type or send clipboard to PC") },
             singleLine = true,
             modifier = Modifier.weight(1f),
         )
         Button(
             enabled = connected && textToSend.isNotEmpty(),
             onClick = {
+                maybeHaptic()
                 AegisTunnelService.sendTextInput(textToSend)
                 textToSend = ""
             },
-        ) { Text("Send") }
+        ) { Text("Type") }
     }
 
     // Media & Safe PC Actions
@@ -394,22 +458,22 @@ private fun PcRemoteTab(state: TunnelUiState) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Media & Quick Keys", style = MaterialTheme.typography.titleSmall)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                IconButton(enabled = connected, onClick = { AegisTunnelService.sendKeyEvent("volume_down") }) {
+                IconButton(enabled = connected, onClick = { maybeHaptic(); AegisTunnelService.sendKeyEvent("volume_down") }) {
                     Icon(Icons.Default.VolumeDown, contentDescription = "Vol-")
                 }
-                IconButton(enabled = connected, onClick = { AegisTunnelService.sendKeyEvent("volume_mute") }) {
+                IconButton(enabled = connected, onClick = { maybeHaptic(); AegisTunnelService.sendKeyEvent("volume_mute") }) {
                     Icon(Icons.Default.VolumeOff, contentDescription = "Mute")
                 }
-                IconButton(enabled = connected, onClick = { AegisTunnelService.sendKeyEvent("volume_up") }) {
+                IconButton(enabled = connected, onClick = { maybeHaptic(); AegisTunnelService.sendKeyEvent("volume_up") }) {
                     Icon(Icons.Default.VolumeUp, contentDescription = "Vol+")
                 }
-                IconButton(enabled = connected, onClick = { AegisTunnelService.sendKeyEvent("media_prev") }) {
+                IconButton(enabled = connected, onClick = { maybeHaptic(); AegisTunnelService.sendKeyEvent("media_prev") }) {
                     Icon(Icons.Default.SkipPrevious, contentDescription = "Prev")
                 }
-                IconButton(enabled = connected, onClick = { AegisTunnelService.sendKeyEvent("media_play_pause") }) {
+                IconButton(enabled = connected, onClick = { maybeHaptic(); AegisTunnelService.sendKeyEvent("media_play_pause") }) {
                     Icon(Icons.Default.PlayArrow, contentDescription = "Play/Pause")
                 }
-                IconButton(enabled = connected, onClick = { AegisTunnelService.sendKeyEvent("media_next") }) {
+                IconButton(enabled = connected, onClick = { maybeHaptic(); AegisTunnelService.sendKeyEvent("media_next") }) {
                     Icon(Icons.Default.SkipNext, contentDescription = "Next")
                 }
             }
@@ -417,7 +481,7 @@ private fun PcRemoteTab(state: TunnelUiState) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     enabled = connected,
-                    onClick = { AegisTunnelService.sendPcAction("lock_screen") },
+                    onClick = { maybeHaptic(); AegisTunnelService.sendPcAction("lock_screen") },
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -426,12 +490,12 @@ private fun PcRemoteTab(state: TunnelUiState) {
                 }
                 OutlinedButton(
                     enabled = connected,
-                    onClick = { AegisTunnelService.sendKeyEvent("enter") },
+                    onClick = { maybeHaptic(); AegisTunnelService.sendKeyEvent("enter") },
                     modifier = Modifier.weight(1f),
                 ) { Text("Enter") }
                 OutlinedButton(
                     enabled = connected,
-                    onClick = { AegisTunnelService.sendKeyEvent("escape") },
+                    onClick = { maybeHaptic(); AegisTunnelService.sendKeyEvent("escape") },
                     modifier = Modifier.weight(1f),
                 ) { Text("Esc") }
             }
@@ -441,7 +505,7 @@ private fun PcRemoteTab(state: TunnelUiState) {
                 state.allowedPcActions.forEach { actionId ->
                     OutlinedButton(
                         enabled = connected,
-                        onClick = { AegisTunnelService.sendPcAction("custom:$actionId") },
+                        onClick = { maybeHaptic(); AegisTunnelService.sendPcAction("custom:$actionId") },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Run: $actionId") }
                 }
@@ -450,35 +514,29 @@ private fun PcRemoteTab(state: TunnelUiState) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RemoteScrcpyTab(vault: SecureVault, state: TunnelUiState) {
+private fun RemoteScrcpyTab(
+    vault: SecureVault,
+    state: TunnelUiState,
+    appConfig: AppConfig,
+    onConfigChange: (AppConfig) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val discoverer = remember { AdbPortDiscoverer(context) }
 
-    var allowScrcpy by remember { mutableStateOf(vault.allowRemoteScrcpy) }
-    var adbPortText by remember { mutableStateOf(vault.configuredAdbPort.toString()) }
+    var adbPortText by remember(appConfig.configuredAdbPort) { mutableStateOf(appConfig.configuredAdbPort.toString()) }
     var probeMessage by remember { mutableStateOf<String?>(null) }
 
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Allow Remote scrcpy While Locked", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "Tunnels ONLY to 127.0.0.1 loopback over your pinned TLS 1.3 mTLS session.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                    )
-                }
-                Switch(
-                    checked = allowScrcpy,
-                    onCheckedChange = {
-                        allowScrcpy = it
-                        vault.allowRemoteScrcpy = it
-                    },
-                )
-            }
+            SettingSwitchRow(
+                title = "Allow Remote scrcpy While Locked",
+                subtitle = "Tunnels strictly to 127.0.0.1 loopback over pinned TLS 1.3 mTLS.",
+                checked = appConfig.allowRemoteScrcpy,
+                onCheckedChange = { onConfigChange(appConfig.copy(allowRemoteScrcpy = it)) },
+            )
 
             Text(
                 text = "Local ADB 127.0.0.1:${state.adbPort} — " +
@@ -498,7 +556,7 @@ private fun RemoteScrcpyTab(vault: SecureVault, state: TunnelUiState) {
                 Button(onClick = {
                     val p = adbPortText.toIntOrNull()
                     if (p != null && p in 1024..65535) {
-                        vault.configuredAdbPort = p
+                        onConfigChange(appConfig.copy(configuredAdbPort = p))
                         scope.launch {
                             val ok = discoverer.isLoopbackPortOpen(p)
                             probeMessage = if (ok) "127.0.0.1:$p is reachable!" else "Saved port $p (not open yet)"
@@ -514,7 +572,7 @@ private fun RemoteScrcpyTab(vault: SecureVault, state: TunnelUiState) {
                         val found = discoverer.discoverWirelessDebugPort()
                         if (found != null) {
                             adbPortText = found.toString()
-                            vault.configuredAdbPort = found
+                            onConfigChange(appConfig.copy(configuredAdbPort = found))
                             probeMessage = "Auto-detected Wireless Debugging on 127.0.0.1:$found"
                         } else {
                             probeMessage = "No Wireless Debugging port detected. Enable Wireless Debugging or run `adb tcpip 5555` once over USB."
@@ -528,7 +586,20 @@ private fun RemoteScrcpyTab(vault: SecureVault, state: TunnelUiState) {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }
 
-            // Battery optimization exemption (critical for locked-screen Doze survival)
+            SettingSwitchRow(
+                title = "Auto-Fallback to Wireless Debugging",
+                subtitle = "Automatically probe mDNS Wireless Debugging if fixed port 5555 is closed.",
+                checked = appConfig.autoDiscoverWirelessAdb,
+                onCheckedChange = { onConfigChange(appConfig.copy(autoDiscoverWirelessAdb = it)) },
+            )
+
+            SettingSwitchRow(
+                title = "Rooted Device: Auto-Start adbd on 5555",
+                subtitle = "Optional: uses `su` if ADB loopback is closed after reboot.",
+                checked = appConfig.rootAutoStartAdb,
+                onCheckedChange = { onConfigChange(appConfig.copy(rootAutoStartAdb = it)) },
+            )
+
             val pm = context.getSystemService(PowerManager::class.java)
             val ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
             if (!ignoringBattery) {
@@ -550,6 +621,397 @@ private fun RemoteScrcpyTab(vault: SecureVault, state: TunnelUiState) {
             }
         }
     }
+
+    // Synced scrcpy Quality & Privacy Defaults (stored on PC config.json over mTLS)
+    ScrcpyQualityCard(state = state)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ScrcpyQualityCard(state: TunnelUiState) {
+    val connected = state.connectionState == ConnectionState.CONNECTED
+    val pcCfg = state.pcConfig ?: RemotePcConfig()
+
+    fun pushScrcpyPatch(patch: JSONObject) {
+        AegisTunnelService.updatePcConfig(JSONObject().put("scrcpy_defaults", patch))
+    }
+
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("scrcpy Session Defaults (Synced to PC)", style = MaterialTheme.typography.titleSmall)
+            if (!connected) {
+                Text(
+                    "Connect to your PC to edit and sync scrcpy defaults live.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                )
+            }
+
+            SettingSwitchRow(
+                title = "Privacy Mode (--turn-screen-off)",
+                subtitle = "Keep phone physical screen dark while mirroring remotely.",
+                checked = pcCfg.scrcpyTurnScreenOff,
+                enabled = connected,
+                onCheckedChange = { pushScrcpyPatch(JSONObject().put("turn_screen_off", it)) },
+            )
+            SettingSwitchRow(
+                title = "Stay Awake (--stay-awake)",
+                subtitle = "Prevent device sleep during active scrcpy sessions.",
+                checked = pcCfg.scrcpyStayAwake,
+                enabled = connected,
+                onCheckedChange = { pushScrcpyPatch(JSONObject().put("stay_awake", it)) },
+            )
+
+            Text("Max Resolution", style = MaterialTheme.typography.labelMedium)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(720 to "720p", 1080 to "1080p", 1280 to "1280p", 1920 to "1920p", 0 to "Native").forEach { (size, label) ->
+                    FilterChip(
+                        selected = pcCfg.scrcpyMaxSize == size,
+                        enabled = connected,
+                        onClick = { pushScrcpyPatch(JSONObject().put("max_size", size)) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+
+            Text("Video Bitrate", style = MaterialTheme.typography.labelMedium)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("2M", "4M", "8M", "16M").forEach { rate ->
+                    FilterChip(
+                        selected = pcCfg.scrcpyBitRate == rate,
+                        enabled = connected,
+                        onClick = { pushScrcpyPatch(JSONObject().put("bit_rate", rate)) },
+                        label = { Text(rate) },
+                    )
+                }
+            }
+
+            Text("Max FPS", style = MaterialTheme.typography.labelMedium)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(30 to "30", 60 to "60", 90 to "90", 0 to "Unlimited").forEach { (fps, label) ->
+                    FilterChip(
+                        selected = pcCfg.scrcpyMaxFps == fps,
+                        enabled = connected,
+                        onClick = { pushScrcpyPatch(JSONObject().put("max_fps", fps)) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AllSettingsTab(
+    state: TunnelUiState,
+    appConfig: AppConfig,
+    isPaired: Boolean,
+    onConfigChange: (AppConfig) -> Unit,
+) {
+    val context = LocalContext.current
+    val connected = state.connectionState == ConnectionState.CONNECTED
+    val pcCfg = state.pcConfig
+
+    var hostText by remember(appConfig.host) { mutableStateOf(appConfig.host) }
+    var portText by remember(appConfig.port) { mutableStateOf(appConfig.port.toString()) }
+    var relayHostText by remember(appConfig.relayHost) { mutableStateOf(appConfig.relayHost) }
+    var relayPortText by remember(appConfig.relayPort) { mutableStateOf(appConfig.relayPort.toString()) }
+    var relayRoomText by remember(appConfig.relayRoom) { mutableStateOf(appConfig.relayRoom) }
+    var pcNameText by remember(pcCfg?.pcName) { mutableStateOf(pcCfg?.pcName ?: state.pcName) }
+    var savedBanner by remember { mutableStateOf<String?>(null) }
+
+    // 1. Connection & Transport Settings
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Connection & Transport", style = MaterialTheme.typography.titleMedium)
+
+            OutlinedTextField(
+                value = hostText,
+                onValueChange = { hostText = it },
+                label = { Text("PC Host / LAN / Tailscale IP") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = portText,
+                onValueChange = { portText = it.filter(Char::isDigit).take(5) },
+                label = { Text("PC mTLS Port (default 8443)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            SettingSwitchRow(
+                title = "Use Zero-Knowledge Relay Mode",
+                subtitle = "Connect via a self-hosted TCP relay for CGNAT/cellular without VPN (mTLS stays end-to-end encrypted).",
+                checked = appConfig.useRelay,
+                onCheckedChange = { onConfigChange(appConfig.copy(useRelay = it)) },
+            )
+
+            if (appConfig.useRelay) {
+                OutlinedTextField(
+                    value = relayHostText,
+                    onValueChange = { relayHostText = it },
+                    label = { Text("Relay Hostname / IP") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = relayPortText,
+                    onValueChange = { relayPortText = it.filter(Char::isDigit).take(5) },
+                    label = { Text("Relay Port (default 8445)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = relayRoomText,
+                    onValueChange = { relayRoomText = it },
+                    label = { Text("Relay Room Secret (32+ chars)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { relayRoomText = SecureVault.generateRelayRoomToken() },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Generate Token") }
+                    if (connected) {
+                        Button(
+                            onClick = {
+                                val rp = relayPortText.toIntOrNull() ?: 8445
+                                AegisTunnelService.updatePcConfig(
+                                    JSONObject().put(
+                                        "relay",
+                                        JSONObject()
+                                            .put("enabled", true)
+                                            .put("host", relayHostText.trim())
+                                            .put("port", rp)
+                                            .put("room", relayRoomText.trim()),
+                                    )
+                                )
+                                savedBanner = "Relay settings pushed to PC!"
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Sync Relay to PC") }
+                    }
+                }
+            }
+
+            Text(
+                "Heartbeat Keepalive: ${appConfig.heartbeatIntervalSec}s",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            Slider(
+                value = appConfig.heartbeatIntervalSec.toFloat(),
+                onValueChange = { onConfigChange(appConfig.copy(heartbeatIntervalSec = it.roundToInt())) },
+                valueRange = 5f..120f,
+            )
+
+            Text(
+                "Reconnect Backoff: ${appConfig.reconnectMinSec}s – ${appConfig.reconnectMaxSec}s",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            Slider(
+                value = appConfig.reconnectMaxSec.toFloat(),
+                onValueChange = { onConfigChange(appConfig.copy(reconnectMaxSec = it.roundToInt())) },
+                valueRange = 10f..180f,
+            )
+
+            SettingSwitchRow(
+                title = "Hold Partial WakeLock",
+                subtitle = "Keeps CPU awake for instant remote scrcpy & heartbeat while locked.",
+                checked = appConfig.holdWakeLock,
+                onCheckedChange = { onConfigChange(appConfig.copy(holdWakeLock = it)) },
+            )
+            SettingSwitchRow(
+                title = "Hold High-Perf Wi-Fi Lock",
+                subtitle = "Prevents Wi-Fi sleep drop-outs when screen is off.",
+                checked = appConfig.holdWifiLock,
+                onCheckedChange = { onConfigChange(appConfig.copy(holdWifiLock = it)) },
+            )
+
+            Button(
+                onClick = {
+                    val updated = appConfig.copy(
+                        host = hostText.trim(),
+                        port = portText.toIntOrNull() ?: 8443,
+                        relayHost = relayHostText.trim(),
+                        relayPort = relayPortText.toIntOrNull() ?: 8445,
+                        relayRoom = relayRoomText.trim(),
+                    )
+                    onConfigChange(updated)
+                    savedBanner = "Connection settings saved."
+                    if (isPaired && state.connectionState != ConnectionState.STOPPED) {
+                        AegisTunnelService.reconnect(context)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Save & Reconnect Tunnel") }
+
+            savedBanner?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+            }
+        }
+    }
+
+    // 2. Touchpad & Input Settings
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Touchpad & Remote Input", style = MaterialTheme.typography.titleMedium)
+
+            Text(
+                "Touchpad Sensitivity: ${"%.1f".format(appConfig.touchpadSensitivity)}x",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            Slider(
+                value = appConfig.touchpadSensitivity,
+                onValueChange = { onConfigChange(appConfig.copy(touchpadSensitivity = it)) },
+                valueRange = 0.5f..3.5f,
+            )
+
+            Text(
+                "Scroll Speed: ${appConfig.scrollSensitivity}",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            Slider(
+                value = appConfig.scrollSensitivity.toFloat(),
+                onValueChange = { onConfigChange(appConfig.copy(scrollSensitivity = it.roundToInt())) },
+                valueRange = 1f..10f,
+                steps = 8,
+            )
+
+            SettingSwitchRow(
+                title = "Invert Scroll Direction",
+                subtitle = "Swap natural vs classic scroll wheel direction.",
+                checked = appConfig.invertScroll,
+                onCheckedChange = { onConfigChange(appConfig.copy(invertScroll = it)) },
+            )
+            SettingSwitchRow(
+                title = "Haptic Feedback",
+                subtitle = "Subtle vibration on mouse clicks and key presses.",
+                checked = appConfig.hapticFeedback,
+                onCheckedChange = { onConfigChange(appConfig.copy(hapticFeedback = it)) },
+            )
+        }
+    }
+
+    // 3. Live PC Companion Configuration (Synced over mTLS)
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("PC Companion Settings (Live mTLS)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (connected) {
+                    OutlinedButton(onClick = { AegisTunnelService.requestPcConfig() }) { Text("Refresh") }
+                }
+            }
+            if (!connected) {
+                Text(
+                    "Connect to your PC to view and edit PC Companion runtime settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                )
+            } else {
+                val cfg = pcCfg ?: RemotePcConfig()
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = pcNameText,
+                        onValueChange = { pcNameText = it },
+                        label = { Text("PC Display Name") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(onClick = {
+                        if (pcNameText.isNotBlank()) {
+                            AegisTunnelService.updatePcConfig(JSONObject().put("pc_name", pcNameText.trim()))
+                        }
+                    }) { Text("Save") }
+                }
+
+                SettingSwitchRow(
+                    title = "Allow PC Remote Control Input",
+                    subtitle = "Master switch on PC to accept or pause mouse/keyboard events.",
+                    checked = cfg.inputEnabled,
+                    onCheckedChange = { AegisTunnelService.updatePcConfig(JSONObject().put("input_enabled", it)) },
+                )
+                SettingSwitchRow(
+                    title = "Allow PC Clipboard Sync",
+                    subtitle = "Enable reading/writing the PC clipboard over mTLS.",
+                    checked = cfg.clipboardSyncEnabled,
+                    onCheckedChange = { AegisTunnelService.updatePcConfig(JSONObject().put("clipboard_sync_enabled", it)) },
+                )
+                SettingSwitchRow(
+                    title = "PC Security Audit Logging",
+                    subtitle = "Record connections, actions, and scrcpy sessions in ~/.aegislink/audit.jsonl.",
+                    checked = cfg.auditLoggingEnabled,
+                    onCheckedChange = { AegisTunnelService.updatePcConfig(JSONObject().put("audit_logging_enabled", it)) },
+                )
+                SettingSwitchRow(
+                    title = "PC Dry-Run Mode (Next Restart)",
+                    subtitle = "Log incoming remote commands without injecting OS input events.",
+                    checked = cfg.dryRun,
+                    onCheckedChange = { AegisTunnelService.updatePcConfig(JSONObject().put("dry_run", it)) },
+                )
+
+                HorizontalDivider()
+                Text(
+                    "PC Allowlisted Custom Actions (Read-Only for Security)",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Text(
+                    text = if (cfg.allowedActions.isEmpty()) {
+                        "None configured in ~/.aegislink/config.json"
+                    } else {
+                        cfg.allowedActions.joinToString(", ")
+                    },
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
+                )
+                state.lastConfigStatus?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+    }
+
+    // 4. Device Security & Boot
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("App Security & Boot", style = MaterialTheme.typography.titleMedium)
+            SettingSwitchRow(
+                title = "Auto-Start Tunnel on Boot (Direct Boot)",
+                subtitle = "Reconnect automatically after phone restart even before first unlock.",
+                checked = appConfig.autoStartOnBoot,
+                onCheckedChange = { onConfigChange(appConfig.copy(autoStartOnBoot = it)) },
+            )
+            SettingSwitchRow(
+                title = "Require Biometrics to Open AegisLink",
+                subtitle = "Gate PC remote control & settings behind fingerprint/PIN.",
+                checked = appConfig.requireBiometricForControl,
+                onCheckedChange = { onConfigChange(appConfig.copy(requireBiometricForControl = it)) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+            )
+        }
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
+    }
 }
 
 @Composable
@@ -563,8 +1025,6 @@ private fun PairingSecurityTab(
     var uriInput by remember { mutableStateOf(initialUri ?: "") }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var pairingBusy by remember { mutableStateOf(false) }
-    var autoBoot by remember { mutableStateOf(vault.autoStartOnBoot) }
-    var biometricGate by remember { mutableStateOf(vault.requireBiometricForControl) }
     var profile by remember { mutableStateOf(vault.loadProfile()) }
 
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -617,21 +1077,6 @@ private fun PairingSecurityTab(
                 Text("PC Host: ${p.host}:${p.port}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                 Text("PC Cert SHA-256: ${p.serverFingerprint.take(24)}...", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                 Text("Phone Cert SHA-256: ${p.clientFingerprint.take(24)}...", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Auto-start tunnel after reboot (Direct Boot)", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                    Switch(checked = autoBoot, onCheckedChange = {
-                        autoBoot = it
-                        vault.autoStartOnBoot = it
-                    })
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Require biometrics to open AegisLink", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                    Switch(checked = biometricGate, onCheckedChange = {
-                        biometricGate = it
-                        vault.requireBiometricForControl = it
-                    })
-                }
 
                 OutlinedButton(
                     onClick = {
