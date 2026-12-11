@@ -3,6 +3,31 @@
   "name": "I want to create a secure",
   "createdAt": "2026-12-11T23:32:44.766Z",
   "filename": "88c9b033-3e0d-4d54-a146-310b8ae85df8.json",
-  "geminiStarted": false,
-  "messages": []
+  "geminiStarted": true,
+  "messages": [
+    {
+      "id": "1788b3e2-07f3-499a-bf88-2636287cc644",
+      "role": "user",
+      "content": "I want to create a secure android app which can safely remote control my pc or establish a secure remote scrcpy session even when phone is locked",
+      "status": "pending",
+      "model": "gemini-3.8-flash-high",
+      "client_type": "gemini-bridge",
+      "parent_message_id": null,
+      "created_at": "2026-12-11T23:33:18.296Z",
+      "sender": "ios",
+      "is_cancelled": false
+    },
+    {
+      "id": "b0061abb-1ee4-4bf2-b910-02b417242137",
+      "role": "agent",
+      "content": "error: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\nAlternatively, try signing in with another personal Google account.\n\nPlease verify your account in your browser to continue:\nhttps://accounts.google.com/v3/signin/continue?plt=AKgnsbvZQ2cCKS9O1y-4bhX5QoJDC0CnTIq-MJ8dynXP-8-CoJYSvc5UroXU--MLnN_bf3wgQy182SV__6lHUAgKira-fjZ-OVp_ztH6WHO-PJvgDnVW6FML2JNTk4G75YHHKLot3pXf&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser\nEligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\nAlternatively, try signing in with another personal Google account.\n\nPlease verify your account in your browser to continue:\nhttps://accounts.google.com/v3/signin/continue?plt=AKgnsbvZQ2cCKS9O1y-4bhX5QoJDC0CnTIq-MJ8dynXP-8-CoJYSvc5UroXU--MLnN_bf3wgQy182SV__6lHUAgKira-fjZ-OVp_ztH6WHO-PJvgDnVW6FML2JNTk4G75YHHKLot3pXf&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser",
+      "status": "error",
+      "model": "gemini-3.8-flash-high",
+      "client_type": "gemini-bridge",
+      "parent_message_id": "1788b3e2-07f3-499a-bf88-2636287cc644",
+      "created_at": "2026-12-11T23:33:25.384Z",
+      "sender": "macOS",
+      "is_cancelled": false
+    }
+  ]
 }
