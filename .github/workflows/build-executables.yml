@@ -34,11 +34,22 @@ jobs:
          built_file: pc/dist/aegislink/aegislink
     runs-on: ${{ matrix.os }}
     steps:
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+          
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
+      - name: Generate and build Android app
+        working-directory: android
+        run: |
+           gradle wrapper --gradle-version 8.9
+           chmod +x gradlew
+           ./gradlew assembleRelease
+           
       - name: Install PyInstaller & optional QR support
         run: |
           python -m pip install --upgrade pip qrcode
