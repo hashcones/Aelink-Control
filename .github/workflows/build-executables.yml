@@ -1,4 +1,4 @@
-name: Build AegisLink Executables
+name: Build AegisLink
 
 on:
   push:
@@ -11,51 +11,73 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Run AegisLink PC security & tunnel tests
+
+      - name: Run AegisLink PC security and tunnel tests
         run: python3 -m unittest discover -s pc/tests -v
+
+  build-android:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Generate Gradle wrapper and build Android release APK
+        working-directory: android
+        run: |
+          gradle wrapper --gradle-version 8.9
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Upload Android release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegislink-android-release
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
 
   build-pc-executables:
     needs: test
     strategy:
       fail-fast: false
       matrix:
-       include:
-       - os: windows-latest
-         artifact_name: aegislink-windows-x64
-         built_file: pc/dist/aegislink/aegislink.exe
-       - os: ubuntu-latest
-         artifact_name: aegislink-linux-x64
-         built_file: pc/dist/aegislink/aegislink
-       - os: macos-latest
-         artifact_name: aegislink-macos-arm64
-         built_file: pc/dist/aegislink/aegislink
+        include:
+          - os: windows-latest
+            artifact_name: aegislink-windows-x64
+            built_file: pc/dist/aegislink/aegislink.exe
+          - os: ubuntu-latest
+            artifact_name: aegislink-linux-x64
+            built_file: pc/dist/aegislink/aegislink
+          - os: macos-latest
+            artifact_name: aegislink-macos-arm64
+            built_file: pc/dist/aegislink/aegislink
+
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-          
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Generate and build Android app
-        working-directory: android
-        run: |
-           gradle wrapper --gradle-version 8.9
-           chmod +x gradlew
-           ./gradlew assembleRelease
-           
-      - name: Install PyInstaller & optional QR support
+      - name: Install PyInstaller and optional QR support
         run: |
           python -m pip install --upgrade pip qrcode
-          pip install 'pyinstaller==6.11.1'
+          pip install "pyinstaller==6.11.1"
 
-      - name: Compile standalone native executable
+      - name: Compile standalone executable
         working-directory: pc
         run: pyinstaller --clean --noconfirm aegislink.spec
 
@@ -68,16 +90,19 @@ jobs:
         run: |
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             cd pc/dist
-            7z a -tzip ../../${{ matrix.artifact_name }}.zip aegislink
+            7z a -tzip "../../${{ matrix.artifact_name }}.zip" aegislink
           elif [[ "${{ runner.os }}" == "macOS" ]]; then
-            ditto -c -k --sequesterRsrc --keepParent pc/dist/aegislink ${{ matrix.artifact_name }}.zip
+            ditto -c -k --sequesterRsrc --keepParent \
+              pc/dist/aegislink "${{ matrix.artifact_name }}.zip"
           else
-            tar -C pc/dist -czf ${{ matrix.artifact_name }}.tar.gz aegislink
+            tar -C pc/dist -czf "${{ matrix.artifact_name }}.tar.gz" aegislink
           fi
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload PC executable artifact
+        uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: |
             ${{ matrix.artifact_name }}.zip
             ${{ matrix.artifact_name }}.tar.gz
+          if-no-files-found: error
