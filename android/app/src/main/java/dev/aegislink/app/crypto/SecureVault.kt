@@ -70,6 +70,8 @@ data class AppConfig(
     // Security & boot
     val autoStartOnBoot: Boolean = false,
     val requireBiometricForControl: Boolean = false,
+    // File access (opt-in)
+    val allowFileAccess: Boolean = false,
 )
 
 /**
@@ -159,6 +161,7 @@ class SecureVault(context: Context) {
         hapticFeedback = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true),
         autoStartOnBoot = prefs.getBoolean(KEY_AUTO_BOOT, false),
         requireBiometricForControl = prefs.getBoolean(KEY_BIOMETRIC_GATE, false),
+        allowFileAccess = prefs.getBoolean(KEY_ALLOW_FILE_ACCESS, false),
     )
 
     fun saveAppConfig(cfg: AppConfig) {
@@ -188,6 +191,7 @@ class SecureVault(context: Context) {
             .putBoolean(KEY_HAPTIC_FEEDBACK, cfg.hapticFeedback)
             .putBoolean(KEY_AUTO_BOOT, cfg.autoStartOnBoot)
             .putBoolean(KEY_BIOMETRIC_GATE, cfg.requireBiometricForControl)
+            .putBoolean(KEY_ALLOW_FILE_ACCESS, cfg.allowFileAccess)
             .apply()
     }
 
@@ -325,6 +329,7 @@ class SecureVault(context: Context) {
         private const val KEY_SCROLL_SENS = "scroll_sens"
         private const val KEY_INVERT_SCROLL = "invert_scroll"
         private const val KEY_HAPTIC_FEEDBACK = "haptic_feedback"
+        private const val KEY_ALLOW_FILE_ACCESS = "allow_file_access"
 
         fun generateRelayRoomToken(): String {
             val bytes = ByteArray(24) // 48 hex chars (>32 min requirement)

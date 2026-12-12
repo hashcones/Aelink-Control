@@ -72,9 +72,9 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install PyInstaller, QR, and built-in PKI support
+      - name: Install PyInstaller, QR, PKI, and screenshare dependencies
         run: |
-          python -m pip install --upgrade pip qrcode cryptography
+          python -m pip install --upgrade pip qrcode cryptography mss Pillow
           pip install "pyinstaller==6.11.1"
 
       - name: Compile standalone executable

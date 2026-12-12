@@ -69,18 +69,34 @@ class Frame:
         return cls(FrameType.CTRL_JSON, 0, raw)
 
     @classmethod
-    def stream_open(cls, stream_id: int, target: str = "adb", port: int | None = None) -> "Frame":
+    def stream_open(
+        cls,
+        stream_id: int,
+        target: str = "adb",
+        port: int | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> "Frame":
         body: dict[str, Any] = {"target": target}
         if port is not None:
             body["port"] = port
+        if extra:
+            body.update(extra)
         raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
         return cls(FrameType.STREAM_OPEN, stream_id, raw)
 
     @classmethod
-    def stream_open_ack(cls, stream_id: int, ok: bool, error: str | None = None) -> "Frame":
+    def stream_open_ack(
+        cls,
+        stream_id: int,
+        ok: bool,
+        error: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> "Frame":
         body: dict[str, Any] = {"ok": ok}
         if error:
             body["error"] = error
+        if extra:
+            body.update(extra)
         raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
         return cls(FrameType.STREAM_OPEN_ACK, stream_id, raw)
 

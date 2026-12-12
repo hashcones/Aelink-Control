@@ -6,19 +6,26 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import dev.aegislink.app.adb.AdbPortDiscoverer
 import dev.aegislink.app.crypto.AppConfig
 import dev.aegislink.app.crypto.SecureVault
 import dev.aegislink.app.protocol.AegisMux
 import dev.aegislink.app.ui.MainActivity
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,15 +38,23 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLSocket
 
 enum class ConnectionState {
@@ -54,6 +69,9 @@ data class RemotePcConfig(
     val pcName: String = "",
     val inputEnabled: Boolean = true,
     val clipboardSyncEnabled: Boolean = true,
+    val screenShareEnabled: Boolean = true,
+    val fileAccessEnabled: Boolean = false,
+    val fileAccessRoot: String = "",
     val dryRun: Boolean = false,
     val auditLoggingEnabled: Boolean = true,
     val scrcpyTurnScreenOff: Boolean = true,
@@ -80,6 +98,9 @@ data class RemotePcConfig(
                 pcName = obj.optString("pc_name", ""),
                 inputEnabled = obj.optBoolean("input_enabled", true),
                 clipboardSyncEnabled = obj.optBoolean("clipboard_sync_enabled", true),
+                screenShareEnabled = obj.optBoolean("screen_share_enabled", true),
+                fileAccessEnabled = obj.optBoolean("file_access_enabled", false),
+                fileAccessRoot = obj.optString("file_access_root", ""),
                 dryRun = obj.optBoolean("dry_run", false),
                 auditLoggingEnabled = obj.optBoolean("audit_logging_enabled", true),
                 scrcpyTurnScreenOff = sc.optBoolean("turn_screen_off", true),
@@ -96,6 +117,36 @@ data class RemotePcConfig(
         }
     }
 }
+
+data class ScreenShareState(
+    val isActive: Boolean = false,
+    val isConnecting: Boolean = false,
+    val frame: Bitmap? = null,
+    val frameSeq: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val monitorIndex: Int = 0,
+    val monitorCount: Int = 1,
+    val fps: Int = 12,
+    val quality: Int = 65,
+    val error: String? = null,
+)
+
+data class FileEntry(
+    val name: String,
+    val isDir: Boolean,
+    val size: Long,
+    val mtime: Long,
+)
+
+data class FileBrowserState(
+    val currentPath: String = "",
+    val rootLabel: String = "",
+    val entries: List<FileEntry> = emptyList(),
+    val isLoading: Boolean = false,
+    val transferStatus: String? = null,
+    val error: String? = null,
+)
 
 data class TunnelUiState(
     val connectionState: ConnectionState = ConnectionState.STOPPED,
@@ -131,6 +182,53 @@ class AegisTunnelService : Service() {
     private var currentWriter: AegisMux.SynchronizedWriter? = null
 
     private val activeStreams = ConcurrentHashMap<Int, Socket>()
+    private val nextPhoneStreamId = AtomicInteger(2) // Even stream IDs are phone-initiated
+
+    // Active PC-to-Android screenshare stream state
+    @Volatile private var activeScreenStreamId: Int? = null
+    private val screenBuffer = ByteArrayOutputStream()
+    private var screenFrameSeq = 0L
+
+    // Phone downloading a file from PC (phone-initiated file_get)
+    private data class ActiveDownload(
+        val fileName: String,
+        val output: OutputStream,
+        val uri: Uri?,
+        val fallbackFile: File?,
+        var bytesWritten: Long = 0L,
+    )
+    private val activeDownloads = ConcurrentHashMap<Int, ActiveDownload>()
+    private val pendingStreamAcks = ConcurrentHashMap<Int, CompletableDeferred<JSONObject>>()
+
+    // PC pushing a file to phone's shared folder (PC-initiated file_put)
+    private data class IncomingPcUpload(
+        val destFile: File,
+        val tmpFile: File,
+        val output: FileOutputStream,
+        var bytesWritten: Long = 0L,
+    )
+    private val incomingPcUploads = ConcurrentHashMap<Int, IncomingPcUpload>()
+
+    private fun allocatePhoneStreamId(): Int = nextPhoneStreamId.getAndAdd(2)
+
+    private fun getPhoneSharedRoot(): File {
+        val base = getExternalFilesDir(null) ?: filesDir
+        val dir = File(base, "shared")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun resolveSafePhonePath(relPath: String): File {
+        val root = getPhoneSharedRoot().canonicalFile
+        val cleaned = relPath.replace('\\', '/').trimStart('/')
+        if (cleaned.isEmpty() || cleaned == ".") return root
+        val candidate = File(root, cleaned).canonicalFile
+        val rootPath = root.path
+        if (candidate.path != rootPath && !candidate.path.startsWith(rootPath + File.separator)) {
+            throw IOException("Path escapes phone shared folder")
+        }
+        return candidate
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -353,23 +451,179 @@ class AegisTunnelService : Service() {
         when (frame.type) {
             AegisMux.FrameType.PING -> writer.writeFrame(AegisMux.Frame.pong(frame.payload))
             AegisMux.FrameType.PONG -> Unit
-            AegisMux.FrameType.CTRL_JSON -> handleControlMessage(frame.jsonPayload())
+            AegisMux.FrameType.CTRL_JSON -> handleControlMessage(frame.jsonPayload(), writer)
             AegisMux.FrameType.STREAM_OPEN -> handleStreamOpen(frame, writer)
-            AegisMux.FrameType.STREAM_DATA -> {
-                val localSock = activeStreams[frame.streamId] ?: return
-                runCatching {
-                    localSock.outputStream.write(frame.payload)
-                    localSock.outputStream.flush()
-                }.onFailure {
-                    closeStream(frame.streamId, writer, notifyPeer = true)
-                }
-            }
-            AegisMux.FrameType.STREAM_CLOSE -> closeStream(frame.streamId, writer, notifyPeer = false)
-            AegisMux.FrameType.STREAM_OPEN_ACK -> Unit
+            AegisMux.FrameType.STREAM_OPEN_ACK -> handleStreamOpenAck(frame)
+            AegisMux.FrameType.STREAM_DATA -> handleStreamData(frame, writer)
+            AegisMux.FrameType.STREAM_CLOSE -> handleStreamClose(frame)
         }
     }
 
-    private fun handleControlMessage(json: JSONObject) {
+    private fun handleStreamOpenAck(frame: AegisMux.Frame) {
+        val sid = frame.streamId
+        val body = runCatching { frame.jsonPayload() }.getOrElse { JSONObject() }
+        val ok = body.optBoolean("ok", false)
+
+        if (sid == activeScreenStreamId) {
+            if (ok) {
+                synchronized(screenBuffer) { screenBuffer.reset() }
+                _screenState.update {
+                    it.copy(
+                        isActive = true,
+                        isConnecting = false,
+                        width = body.optInt("width", it.width),
+                        height = body.optInt("height", it.height),
+                        monitorCount = body.optInt("monitors", it.monitorCount).coerceAtLeast(1),
+                        error = null,
+                    )
+                }
+            } else {
+                activeScreenStreamId = null
+                _screenState.update {
+                    it.copy(
+                        isActive = false,
+                        isConnecting = false,
+                        error = body.optString("error", "PC rejected screenshare"),
+                    )
+                }
+            }
+            return
+        }
+
+        val deferred = pendingStreamAcks.remove(sid)
+        if (deferred != null) {
+            deferred.complete(body)
+            return
+        }
+
+        // Download ACK
+        val dl = activeDownloads[sid]
+        if (dl != null && !ok) {
+            finishDownload(sid, ok = false, error = body.optString("error", "Download rejected"))
+        }
+    }
+
+    private fun handleStreamData(
+        frame: AegisMux.Frame,
+        writer: AegisMux.SynchronizedWriter,
+    ) {
+        val sid = frame.streamId
+        // 1. PC screenshare JPEG packet stream
+        if (sid == activeScreenStreamId) {
+            processScreenData(frame.payload)
+            return
+        }
+
+        // 2. Phone downloading a file from PC
+        val dl = activeDownloads[sid]
+        if (dl != null) {
+            runCatching {
+                dl.output.write(frame.payload)
+                dl.bytesWritten += frame.payload.size
+            }.onFailure { err ->
+                finishDownload(sid, ok = false, error = err.message ?: "Write failed")
+                runCatching { writer.writeFrame(AegisMux.Frame.streamClose(sid, "error")) }
+            }
+            return
+        }
+
+        // 3. PC pushing a file to phone's shared folder
+        val up = incomingPcUploads[sid]
+        if (up != null) {
+            runCatching {
+                up.output.write(frame.payload)
+                up.bytesWritten += frame.payload.size
+            }.onFailure {
+                abortIncomingPcUpload(sid)
+                runCatching { writer.writeFrame(AegisMux.Frame.streamClose(sid, "error")) }
+            }
+            return
+        }
+
+        // 4. Local ADB / scrcpy loopback stream
+        val localSock = activeStreams[sid] ?: return
+        runCatching {
+            localSock.outputStream.write(frame.payload)
+            localSock.outputStream.flush()
+        }.onFailure {
+            closeStream(sid, writer, notifyPeer = true)
+        }
+    }
+
+    private fun handleStreamClose(frame: AegisMux.Frame) {
+        val sid = frame.streamId
+        val reason = frame.payload.toString(Charsets.UTF_8)
+
+        if (sid == activeScreenStreamId) {
+            activeScreenStreamId = null
+            synchronized(screenBuffer) { screenBuffer.reset() }
+            _screenState.update { it.copy(isActive = false, isConnecting = false) }
+            return
+        }
+
+        if (activeDownloads.containsKey(sid)) {
+            val ok = reason.isEmpty() || reason == "eof"
+            finishDownload(sid, ok = ok, error = if (ok) null else reason)
+            return
+        }
+
+        if (incomingPcUploads.containsKey(sid)) {
+            finishIncomingPcUpload(sid, reason)
+            return
+        }
+
+        closeStream(sid, null, notifyPeer = false)
+    }
+
+    private fun processScreenData(chunk: ByteArray) {
+        var latestJpeg: ByteArray? = null
+        var latestW = 0
+        var latestH = 0
+        synchronized(screenBuffer) {
+            screenBuffer.write(chunk)
+            val all = screenBuffer.toByteArray()
+            var offset = 0
+            while (all.size - offset >= 8) {
+                val hdr = ByteBuffer.wrap(all, offset, 8).order(ByteOrder.BIG_ENDIAN)
+                val payloadLen = hdr.int
+                val w = hdr.short.toInt() and 0xFFFF
+                val h = hdr.short.toInt() and 0xFFFF
+                if (payloadLen <= 0 || payloadLen > 8 * 1024 * 1024) {
+                    // Corrupt frame; resync by clearing buffer
+                    screenBuffer.reset()
+                    return
+                }
+                if (all.size - offset - 8 < payloadLen) break
+                latestJpeg = all.copyOfRange(offset + 8, offset + 8 + payloadLen)
+                latestW = w
+                latestH = h
+                offset += 8 + payloadLen
+            }
+            if (offset > 0) {
+                val remaining = all.size - offset
+                screenBuffer.reset()
+                if (remaining > 0) {
+                    screenBuffer.write(all, offset, remaining)
+                }
+            }
+        }
+        val jpeg = latestJpeg ?: return
+        val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
+        screenFrameSeq += 1
+        _screenState.update {
+            it.copy(
+                isActive = true,
+                isConnecting = false,
+                frame = bmp,
+                frameSeq = screenFrameSeq,
+                width = if (latestW > 0) latestW else bmp.width,
+                height = if (latestH > 0) latestH else bmp.height,
+                error = null,
+            )
+        }
+    }
+
+    private fun handleControlMessage(json: JSONObject, writer: AegisMux.SynchronizedWriter) {
         when (json.optString("type")) {
             "hello_ack" -> {
                 val actions = mutableListOf<String>()
@@ -406,6 +660,93 @@ class AegisTunnelService : Service() {
                     }
                 }
             }
+            "fs_list_result" -> {
+                val ok = json.optBoolean("ok", false)
+                if (ok) {
+                    val entries = mutableListOf<FileEntry>()
+                    val arr = json.optJSONArray("entries")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val e = arr.optJSONObject(i) ?: continue
+                            entries.add(
+                                FileEntry(
+                                    name = e.optString("name", ""),
+                                    isDir = e.optBoolean("is_dir", false),
+                                    size = e.optLong("size", 0L),
+                                    mtime = e.optLong("mtime", 0L),
+                                )
+                            )
+                        }
+                    }
+                    _fileState.update {
+                        it.copy(
+                            currentPath = json.optString("path", ""),
+                            rootLabel = json.optString("root", it.rootLabel),
+                            entries = entries,
+                            isLoading = false,
+                            error = null,
+                        )
+                    }
+                } else {
+                    _fileState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = json.optString("error", "Unable to list PC files"),
+                        )
+                    }
+                }
+            }
+            "phone_fs_list" -> {
+                val reqId = json.optString("id", "")
+                val relPath = json.optString("path", "")
+                serviceScope.launch {
+                    val resp = handlePhoneFsList(reqId, relPath)
+                    runCatching { writer.writeFrame(AegisMux.Frame.ctrlJson(resp)) }
+                }
+            }
+        }
+    }
+
+    private fun handlePhoneFsList(reqId: String, relPath: String): JSONObject {
+        val cfg = vault.loadAppConfig()
+        if (!cfg.allowFileAccess) {
+            return JSONObject()
+                .put("type", "phone_fs_list_result")
+                .put("id", reqId)
+                .put("ok", false)
+                .put("error", "Phone file access is disabled. Enable it in AegisLink Settings on the phone.")
+        }
+        return try {
+            val root = getPhoneSharedRoot().canonicalFile
+            val dir = resolveSafePhonePath(relPath)
+            if (!dir.exists() || !dir.isDirectory) {
+                throw IOException("Directory not found: ${relPath.ifEmpty { "/" }}")
+            }
+            val files = dir.listFiles()?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
+                ?: emptyList()
+            val arr = JSONArray()
+            for (f in files.take(1000)) {
+                arr.put(
+                    JSONObject()
+                        .put("name", f.name)
+                        .put("is_dir", f.isDirectory)
+                        .put("size", if (f.isDirectory) 0L else f.length())
+                        .put("mtime", f.lastModified() / 1000L)
+                )
+            }
+            val relDisplay = if (dir.path == root.path) "" else dir.path.removePrefix(root.path + File.separator).replace('\\', '/')
+            JSONObject()
+                .put("type", "phone_fs_list_result")
+                .put("id", reqId)
+                .put("ok", true)
+                .put("path", relDisplay)
+                .put("entries", arr)
+        } catch (e: Exception) {
+            JSONObject()
+                .put("type", "phone_fs_list_result")
+                .put("id", reqId)
+                .put("ok", false)
+                .put("error", e.message ?: "Failed to list phone files")
         }
     }
 
@@ -418,6 +759,71 @@ class AegisTunnelService : Service() {
         val target = req?.optString("target", "") ?: ""
         val cfg = vault.loadAppConfig()
 
+        // PC pulling a file from the phone's shared folder
+        if (target == "file_get") {
+            if (!cfg.allowFileAccess) {
+                writer.writeFrame(
+                    AegisMux.Frame.streamOpenAck(streamId, ok = false, error = "Phone file access disabled")
+                )
+                return
+            }
+            val relPath = req?.optString("path", "") ?: ""
+            serviceScope.launch {
+                try {
+                    val file = resolveSafePhonePath(relPath)
+                    if (!file.isFile) {
+                        writer.writeFrame(AegisMux.Frame.streamOpenAck(streamId, ok = false, error = "File not found: $relPath"))
+                        return@launch
+                    }
+                    writer.writeFrame(
+                        AegisMux.Frame.streamOpenAck(
+                            streamId,
+                            ok = true,
+                            extra = JSONObject().put("size", file.length()).put("name", file.name),
+                        )
+                    )
+                    file.inputStream().use { input ->
+                        val buf = ByteArray(49152)
+                        while (isActive) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            writer.writeStreamChunks(streamId, buf, n)
+                        }
+                    }
+                    writer.writeFrame(AegisMux.Frame.streamClose(streamId, "eof"))
+                } catch (e: Exception) {
+                    runCatching {
+                        writer.writeFrame(AegisMux.Frame.streamOpenAck(streamId, ok = false, error = e.message ?: "Read error"))
+                    }
+                }
+            }
+            return
+        }
+
+        // PC pushing a file into the phone's shared folder
+        if (target == "file_put") {
+            if (!cfg.allowFileAccess) {
+                writer.writeFrame(
+                    AegisMux.Frame.streamOpenAck(streamId, ok = false, error = "Phone file access disabled")
+                )
+                return
+            }
+            val relPath = req?.optString("path", "") ?: ""
+            try {
+                val dest = resolveSafePhonePath(relPath)
+                if (dest.isDirectory || dest.path == getPhoneSharedRoot().canonicalPath) {
+                    throw IOException("Destination must be a file path")
+                }
+                dest.parentFile?.mkdirs()
+                val tmp = File(dest.parentFile, ".${dest.name}.part")
+                incomingPcUploads[streamId] = IncomingPcUpload(dest, tmp, FileOutputStream(tmp))
+                writer.writeFrame(AegisMux.Frame.streamOpenAck(streamId, ok = true))
+            } catch (e: Exception) {
+                writer.writeFrame(AegisMux.Frame.streamOpenAck(streamId, ok = false, error = e.message ?: "Upload rejected"))
+            }
+            return
+        }
+
         // Security invariant #1: User must explicitly permit remote scrcpy
         if (!cfg.allowRemoteScrcpy) {
             writer.writeFrame(
@@ -426,7 +832,7 @@ class AegisTunnelService : Service() {
             return
         }
 
-        // Security invariant #2: Only "adb" target is allowed — never arbitrary hosts/ports (no SSRF)
+        // Security invariant #2: Only "adb" target is allowed for TCP forwarding (no SSRF)
         if (target != "adb") {
             writer.writeFrame(
                 AegisMux.Frame.streamOpenAck(streamId, ok = false, error = "Unsupported tunnel target: $target")
@@ -495,6 +901,58 @@ class AegisTunnelService : Service() {
         }
     }
 
+    private fun finishDownload(sid: Int, ok: Boolean, error: String?) {
+        val dl = activeDownloads.remove(sid) ?: return
+        runCatching { dl.output.flush(); dl.output.close() }
+        if (!ok) {
+            dl.uri?.let { runCatching { contentResolver.delete(it, null, null) } }
+            dl.fallbackFile?.let { runCatching { it.delete() } }
+            _fileState.update { it.copy(transferStatus = null, error = error ?: "Download failed") }
+        } else {
+            val destDesc = if (dl.uri != null) "Downloads/AegisLink/${dl.fileName}" else dl.fallbackFile?.name ?: dl.fileName
+            _fileState.update {
+                it.copy(
+                    transferStatus = "Saved $destDesc (${formatBytes(dl.bytesWritten)})",
+                    error = null,
+                )
+            }
+        }
+    }
+
+    private fun finishIncomingPcUpload(sid: Int, reason: String) {
+        val up = incomingPcUploads.remove(sid) ?: return
+        runCatching { up.output.flush(); up.output.close() }
+        if (reason.isEmpty() || reason == "eof") {
+            if (up.destFile.exists()) up.destFile.delete()
+            up.tmpFile.renameTo(up.destFile)
+        } else {
+            up.tmpFile.delete()
+        }
+    }
+
+    private fun abortIncomingPcUpload(sid: Int) {
+        val up = incomingPcUploads.remove(sid) ?: return
+        runCatching { up.output.close() }
+        up.tmpFile.delete()
+    }
+
+    private fun createDownloadSink(fileName: String): Triple<OutputStream, Uri?, File?> {
+        val safeName = fileName.replace(Regex("[/\\\\:*?\"<>|]"), "_").ifBlank { "aegislink_download" }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/AegisLink")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                val out = contentResolver.openOutputStream(uri)
+                if (out != null) return Triple(out, uri, null)
+            }
+        }
+        val dest = File(getPhoneSharedRoot(), safeName)
+        return Triple(FileOutputStream(dest), null, dest)
+    }
+
     private fun closeStream(
         streamId: Int,
         writer: AegisMux.SynchronizedWriter?,
@@ -514,6 +972,19 @@ class AegisTunnelService : Service() {
     }
 
     private fun closeActiveConnection() {
+        activeScreenStreamId = null
+        synchronized(screenBuffer) { screenBuffer.reset() }
+        _screenState.update { it.copy(isActive = false, isConnecting = false) }
+        for (sid in activeDownloads.keys.toList()) {
+            finishDownload(sid, ok = false, error = "Disconnected during download")
+        }
+        for (sid in incomingPcUploads.keys.toList()) {
+            abortIncomingPcUpload(sid)
+        }
+        for ((_, def) in pendingStreamAcks) {
+            def.complete(JSONObject().put("ok", false).put("error", "Disconnected"))
+        }
+        pendingStreamAcks.clear()
         for (sid in activeStreams.keys.toList()) {
             closeStream(sid, null, notifyPeer = false)
         }
@@ -621,6 +1092,124 @@ class AegisTunnelService : Service() {
         nm.notify(NOTIFICATION_ID, buildNotification(text))
     }
 
+    private fun startScreenShareImpl(fps: Int, maxWidth: Int, quality: Int, monitor: Int) {
+        val writer = currentWriter ?: return
+        stopScreenShareImpl()
+        val sid = allocatePhoneStreamId()
+        activeScreenStreamId = sid
+        synchronized(screenBuffer) { screenBuffer.reset() }
+        _screenState.update {
+            it.copy(
+                isConnecting = true,
+                isActive = false,
+                fps = fps,
+                quality = quality,
+                monitorIndex = monitor,
+                error = null,
+            )
+        }
+        serviceScope.launch {
+            val req = JSONObject()
+                .put("target", "screen")
+                .put("fps", fps)
+                .put("max_width", maxWidth)
+                .put("quality", quality)
+                .put("monitor", monitor)
+            runCatching { writer.writeFrame(AegisMux.Frame.streamOpen(sid, req)) }
+                .onFailure { err ->
+                    activeScreenStreamId = null
+                    _screenState.update { it.copy(isConnecting = false, isActive = false, error = err.message) }
+                }
+        }
+    }
+
+    private fun stopScreenShareImpl() {
+        val sid = activeScreenStreamId ?: return
+        activeScreenStreamId = null
+        synchronized(screenBuffer) { screenBuffer.reset() }
+        _screenState.update { it.copy(isActive = false, isConnecting = false) }
+        val writer = currentWriter ?: return
+        serviceScope.launch {
+            runCatching { writer.writeFrame(AegisMux.Frame.streamClose(sid, "stopped")) }
+        }
+    }
+
+    private fun requestPcFileListImpl(path: String) {
+        val writer = currentWriter ?: return
+        _fileState.update { it.copy(isLoading = true, error = null) }
+        serviceScope.launch {
+            val req = JSONObject()
+                .put("type", "fs_list")
+                .put("id", "fs_${System.currentTimeMillis()}")
+                .put("path", path)
+            runCatching { writer.writeFrame(AegisMux.Frame.ctrlJson(req)) }
+                .onFailure { err ->
+                    _fileState.update { it.copy(isLoading = false, error = err.message) }
+                }
+        }
+    }
+
+    private fun downloadPcFileImpl(remotePath: String, fileName: String) {
+        val writer = currentWriter ?: return
+        _fileState.update { it.copy(transferStatus = "Downloading $fileName...", error = null) }
+        serviceScope.launch {
+            try {
+                val (out, uri, fallbackFile) = createDownloadSink(fileName)
+                val sid = allocatePhoneStreamId()
+                activeDownloads[sid] = ActiveDownload(fileName, out, uri, fallbackFile)
+                val req = JSONObject()
+                    .put("target", "file_get")
+                    .put("path", remotePath)
+                writer.writeFrame(AegisMux.Frame.streamOpen(sid, req))
+            } catch (e: Exception) {
+                _fileState.update { it.copy(transferStatus = null, error = e.message ?: "Download failed") }
+            }
+        }
+    }
+
+    private fun uploadFileToPcImpl(contentUri: Uri, targetDir: String, fileName: String) {
+        val writer = currentWriter ?: return
+        val remotePath = if (targetDir.isBlank()) fileName else "$targetDir/$fileName"
+        _fileState.update { it.copy(transferStatus = "Uploading $fileName...", error = null) }
+        serviceScope.launch {
+            val sid = allocatePhoneStreamId()
+            val ackDef = CompletableDeferred<JSONObject>()
+            pendingStreamAcks[sid] = ackDef
+            try {
+                val size = contentResolver.openAssetFileDescriptor(contentUri, "r")?.use { it.length } ?: 0L
+                val req = JSONObject()
+                    .put("target", "file_put")
+                    .put("path", remotePath)
+                    .put("size", if (size >= 0L) size else 0L)
+                writer.writeFrame(AegisMux.Frame.streamOpen(sid, req))
+                val ack = withTimeoutOrNull(15_000) { ackDef.await() }
+                if (ack == null || !ack.optBoolean("ok", false)) {
+                    throw IOException(ack?.optString("error", "Upload rejected") ?: "Upload timed out")
+                }
+                var sent = 0L
+                contentResolver.openInputStream(contentUri)?.use { input ->
+                    val buf = ByteArray(49152)
+                    while (isActive) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        writer.writeStreamChunks(sid, buf, n)
+                        sent += n
+                    }
+                } ?: throw IOException("Unable to read selected file")
+                writer.writeFrame(AegisMux.Frame.streamClose(sid, "eof"))
+                _fileState.update {
+                    it.copy(transferStatus = "Uploaded $fileName (${formatBytes(sent)})", error = null)
+                }
+                delay(150)
+                requestPcFileListImpl(targetDir)
+            } catch (e: Exception) {
+                pendingStreamAcks.remove(sid)
+                runCatching { writer.writeFrame(AegisMux.Frame.streamClose(sid, "error")) }
+                _fileState.update { it.copy(transferStatus = null, error = e.message ?: "Upload failed") }
+            }
+        }
+    }
+
     companion object {
         const val ACTION_START = "dev.aegislink.app.action.START"
         const val ACTION_STOP = "dev.aegislink.app.action.STOP"
@@ -630,6 +1219,12 @@ class AegisTunnelService : Service() {
 
         private val _state = MutableStateFlow(TunnelUiState())
         val state: StateFlow<TunnelUiState> = _state.asStateFlow()
+
+        private val _screenState = MutableStateFlow(ScreenShareState())
+        val screenState: StateFlow<ScreenShareState> = _screenState.asStateFlow()
+
+        private val _fileState = MutableStateFlow(FileBrowserState())
+        val fileState: StateFlow<FileBrowserState> = _fileState.asStateFlow()
 
         @Volatile
         private var activeInstance: AegisTunnelService? = null
@@ -665,6 +1260,15 @@ class AegisTunnelService : Service() {
             activeInstance?.sendControl(JSONObject().put("type", "mouse_move").put("dx", dx).put("dy", dy))
         }
 
+        fun sendMouseMoveAbs(xNorm: Float, yNorm: Float) {
+            activeInstance?.sendControl(
+                JSONObject()
+                    .put("type", "mouse_move_abs")
+                    .put("x", xNorm.coerceIn(0f, 1f).toDouble())
+                    .put("y", yNorm.coerceIn(0f, 1f).toDouble())
+            )
+        }
+
         fun sendMouseClick(button: String = "left", action: String = "click") {
             activeInstance?.sendControl(
                 JSONObject().put("type", "mouse_click").put("button", button).put("action", action)
@@ -694,6 +1298,37 @@ class AegisTunnelService : Service() {
 
         fun sendClipboard(text: String) {
             activeInstance?.sendControl(JSONObject().put("type", "clipboard_set").put("text", text))
+        }
+
+        fun startScreenShare(fps: Int = 12, maxWidth: Int = 1280, quality: Int = 65, monitor: Int = 0) {
+            activeInstance?.startScreenShareImpl(fps, maxWidth, quality, monitor)
+        }
+
+        fun stopScreenShare() {
+            activeInstance?.stopScreenShareImpl()
+        }
+
+        fun requestPcFileList(path: String = "") {
+            activeInstance?.requestPcFileListImpl(path)
+        }
+
+        fun downloadPcFile(remotePath: String, fileName: String) {
+            activeInstance?.downloadPcFileImpl(remotePath, fileName)
+        }
+
+        fun uploadFileToPc(uri: Uri, targetDir: String, fileName: String) {
+            activeInstance?.uploadFileToPcImpl(uri, targetDir, fileName)
+        }
+
+        fun sharedFolderPath(context: Context): String {
+            val base = context.getExternalFilesDir(null) ?: context.filesDir
+            return File(base, "shared").absolutePath
+        }
+
+        private fun formatBytes(bytes: Long): String = when {
+            bytes < 1024L -> "$bytes B"
+            bytes < 1024L * 1024L -> "%.1f KB".format(bytes / 1024.0)
+            else -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
         }
     }
 }

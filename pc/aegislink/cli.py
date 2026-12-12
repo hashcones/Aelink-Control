@@ -132,6 +132,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cfg.pc_name = args.name
     if args.dry_run:
         cfg.dry_run = True
+    if args.enable_files:
+        cfg.file_access_enabled = True
+    if args.files_root:
+        cfg.file_access_root = args.files_root
+    if args.enable_files or args.files_root:
+        cfg.save(pki.state_dir)
 
     backend = create_default_input_backend(
         dry_run=cfg.dry_run,
@@ -154,6 +160,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print(f"  CA SHA-256:  {pki.ca_fingerprint()[:16]}...")
         print(f"  IPC Control: 127.0.0.1:{server.bound_ipc_port}")
         print(f"  Relay Mode:  {'ON -> ' + cfg.relay.host if cfg.relay.enabled else 'OFF (Direct)'}")
+        print(f"  Screenshare: {'ON' if cfg.screen_share_enabled else 'OFF'}")
+        print(f"  File Access: {'ON (' + (cfg.file_access_root or str(Path.home())) + ')' if cfg.file_access_enabled else 'OFF'}")
         print(f"  Dry-run:     {cfg.dry_run}")
 
         ngrok: NgrokTunnelManager | None = None
@@ -260,6 +268,74 @@ def cmd_relay(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_files(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    action = args.files_action
+    try:
+        if action == "ls":
+            res = asyncio.run(
+                send_ipc_request(
+                    state_dir,
+                    {"cmd": "phone_fs_list", "device": args.device, "path": args.path or ""},
+                )
+            )
+            if not res.get("ok"):
+                print(f"Error: {res.get('error', 'unknown')}", file=sys.stderr)
+                return 1
+            cur = res.get("path") or "/"
+            print(f"Phone directory: {cur}")
+            for entry in res.get("entries", []):
+                tag = "<DIR>" if entry.get("is_dir") else f"{entry.get('size', 0):>10} B"
+                print(f"  {tag:12}  {entry.get('name', '')}")
+            return 0
+
+        if action == "pull":
+            remote = args.remote_path
+            dest = Path(args.local_dest) if args.local_dest else Path.cwd() / Path(remote).name
+            res = asyncio.run(
+                send_ipc_request(
+                    state_dir,
+                    {
+                        "cmd": "phone_file_pull",
+                        "device": args.device,
+                        "remote_path": remote,
+                        "local_dest": str(dest.resolve()),
+                    },
+                    timeout=180.0,
+                )
+            )
+            if not res.get("ok"):
+                print(f"Error: {res.get('error', 'unknown')}", file=sys.stderr)
+                return 1
+            print(f"Pulled {res.get('bytes', 0)} bytes -> {res.get('path')}")
+            return 0
+
+        if action == "push":
+            src = Path(args.local_src).expanduser().resolve()
+            remote = args.remote_path or src.name
+            res = asyncio.run(
+                send_ipc_request(
+                    state_dir,
+                    {
+                        "cmd": "phone_file_push",
+                        "device": args.device,
+                        "local_src": str(src),
+                        "remote_path": remote,
+                    },
+                    timeout=180.0,
+                )
+            )
+            if not res.get("ok"):
+                print(f"Error: {res.get('error', 'unknown')}", file=sys.stderr)
+                return 1
+            print(f"Pushed {res.get('bytes', 0)} bytes -> phone:{res.get('remote_path')}")
+            return 0
+    except Exception as exc:
+        print(f"File transfer failed: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aegislink",
@@ -294,6 +370,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--ipc-port", type=int, default=None)
     p_serve.add_argument("--name", help="Friendly PC name")
     p_serve.add_argument("--dry-run", action="store_true", help="Log PC control inputs without sending OS events")
+    p_serve.add_argument("--enable-files", action="store_true", help="Enable opt-in PC file access for paired phones")
+    p_serve.add_argument("--files-root", help="Restrict PC file access to this directory (default: home folder)")
     p_serve.add_argument("--ngrok", action="store_true", help="Expose the daemon through an ngrok TCP tunnel")
     p_serve.add_argument("--ngrok-pair", action="store_true", help="With --ngrok: also start a one-time pairing session over ngrok")
     p_serve.add_argument("--ngrok-remote-addr", help="Reserved ngrok TCP address to use (e.g. 1.tcp.ngrok.io:20000)")
@@ -332,6 +410,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--max-fps", type=int, default=None, help="scrcpy max FPS (0 = unlimited)")
     p_sc.add_argument("scrcpy_args", nargs="*", help="Additional arguments passed to scrcpy")
     p_sc.set_defaults(func=cmd_scrcpy)
+
+    p_files = sub.add_parser("files", help="Browse and transfer files with a connected Android phone (opt-in)")
+    p_files.add_argument("--device", help="Device name or fingerprint prefix")
+    fsub = p_files.add_subparsers(dest="files_action", required=True)
+    p_fls = fsub.add_parser("ls", help="List files in the phone's shared folder")
+    p_fls.add_argument("path", nargs="?", default="", help="Relative path inside phone shared folder")
+    p_fpull = fsub.add_parser("pull", help="Download a file from the phone to this PC")
+    p_fpull.add_argument("remote_path", help="Relative path on the phone")
+    p_fpull.add_argument("local_dest", nargs="?", help="Local destination path (defaults to current dir)")
+    p_fpush = fsub.add_parser("push", help="Upload a file from this PC to the phone's shared folder")
+    p_fpush.add_argument("local_src", help="Local file path on this PC")
+    p_fpush.add_argument("remote_path", nargs="?", help="Relative destination path on the phone")
+    p_files.set_defaults(func=cmd_files)
 
     p_rel = sub.add_parser("relay", help="Run optional zero-knowledge TCP relay for CGNAT/cellular")
     p_rel.add_argument("--bind", default="0.0.0.0")

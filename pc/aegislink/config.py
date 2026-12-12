@@ -78,6 +78,9 @@ class PCConfig:
     ipc_port: int = 18443
     input_enabled: bool = True
     clipboard_sync_enabled: bool = True
+    screen_share_enabled: bool = True
+    file_access_enabled: bool = False
+    file_access_root: str = ""
     dry_run: bool = False
     audit_logging_enabled: bool = True
     scrcpy_defaults: ScrcpyDefaults = field(default_factory=ScrcpyDefaults)
@@ -96,6 +99,9 @@ class PCConfig:
             "ipc_port": self.ipc_port,
             "input_enabled": self.input_enabled,
             "clipboard_sync_enabled": self.clipboard_sync_enabled,
+            "screen_share_enabled": self.screen_share_enabled,
+            "file_access_enabled": self.file_access_enabled,
+            "file_access_root": self.file_access_root,
             "dry_run": self.dry_run,
             "audit_logging_enabled": self.audit_logging_enabled,
             "scrcpy_defaults": self.scrcpy_defaults.to_dict(),
@@ -110,6 +116,9 @@ class PCConfig:
             "port": self.port,
             "input_enabled": self.input_enabled,
             "clipboard_sync_enabled": self.clipboard_sync_enabled,
+            "screen_share_enabled": self.screen_share_enabled,
+            "file_access_enabled": self.file_access_enabled,
+            "file_access_root": self.file_access_root,
             "dry_run": self.dry_run,
             "audit_logging_enabled": self.audit_logging_enabled,
             "scrcpy_defaults": self.scrcpy_defaults.to_dict(),
@@ -127,6 +136,11 @@ class PCConfig:
                 "allowed_actions is read-only from Android and must be edited locally on the PC"
             )
 
+        if "file_access_root" in patch:
+            raise ConfigValidationError(
+                "file_access_root is read-only from Android and must be edited locally on the PC"
+            )
+
         if "pc_name" in patch:
             name = str(patch["pc_name"]).strip()
             if not name or len(name) > 64:
@@ -138,6 +152,12 @@ class PCConfig:
 
         if "clipboard_sync_enabled" in patch:
             self.clipboard_sync_enabled = bool(patch["clipboard_sync_enabled"])
+
+        if "screen_share_enabled" in patch:
+            self.screen_share_enabled = bool(patch["screen_share_enabled"])
+
+        if "file_access_enabled" in patch:
+            self.file_access_enabled = bool(patch["file_access_enabled"])
 
         if "dry_run" in patch:
             self.dry_run = bool(patch["dry_run"])
@@ -210,6 +230,9 @@ class PCConfig:
             ipc_port=int(raw.get("ipc_port", 18443)),
             input_enabled=bool(raw.get("input_enabled", True)),
             clipboard_sync_enabled=bool(raw.get("clipboard_sync_enabled", True)),
+            screen_share_enabled=bool(raw.get("screen_share_enabled", True)),
+            file_access_enabled=bool(raw.get("file_access_enabled", False)),
+            file_access_root=str(raw.get("file_access_root", "")),
             dry_run=bool(raw.get("dry_run", False)),
             audit_logging_enabled=bool(raw.get("audit_logging_enabled", True)),
             scrcpy_defaults=ScrcpyDefaults.from_dict(raw.get("scrcpy_defaults")),

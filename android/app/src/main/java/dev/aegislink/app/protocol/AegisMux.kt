@@ -61,8 +61,17 @@ object AegisMux {
             fun ctrlJson(obj: JSONObject): Frame =
                 Frame(FrameType.CTRL_JSON, 0, obj.toString().toByteArray(Charsets.UTF_8))
 
-            fun streamOpenAck(streamId: Int, ok: Boolean, error: String? = null): Frame {
-                val obj = JSONObject().put("ok", ok)
+            fun streamOpen(streamId: Int, body: JSONObject): Frame =
+                Frame(FrameType.STREAM_OPEN, streamId, body.toString().toByteArray(Charsets.UTF_8))
+
+            fun streamOpenAck(
+                streamId: Int,
+                ok: Boolean,
+                error: String? = null,
+                extra: JSONObject? = null,
+            ): Frame {
+                val obj = extra ?: JSONObject()
+                obj.put("ok", ok)
                 if (error != null) obj.put("error", error)
                 return Frame(FrameType.STREAM_OPEN_ACK, streamId, obj.toString().toByteArray(Charsets.UTF_8))
             }

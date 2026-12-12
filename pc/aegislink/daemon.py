@@ -17,9 +17,17 @@ from typing import Any
 
 from . import PROTOCOL_VERSION
 from .config import ConfigValidationError, PCConfig
+from .file_transfer import (
+    MAX_FILE_TRANSFER_BYTES,
+    FileAccessError,
+    get_file_root,
+    list_directory,
+    resolve_safe_path,
+)
 from .input_backend import InputBackend, InputSecurityError, create_default_input_backend
 from .pki import PKIManager, cert_fingerprint_sha256
 from .protocol import Frame, FrameType, MuxWriter, ProtocolError, read_frame
+from .screen_share import ScreenCaptureError, ScreenCapturer, list_monitors
 
 LOG = logging.getLogger("aegislink.daemon")
 
@@ -47,10 +55,25 @@ class AuditLogger:
 @dataclass
 class ActiveStream:
     stream_id: int
-    local_writer: asyncio.StreamWriter
+    local_writer: asyncio.StreamWriter | None
     open_event: asyncio.Event = field(default_factory=asyncio.Event)
     open_ok: bool = False
     open_error: str | None = None
+    open_meta: dict[str, Any] = field(default_factory=dict)
+    # Optional file-pull receiver state (PC pulling a file from the phone)
+    file_sink: Any = None
+    done_event: asyncio.Event | None = None
+    bytes_received: int = 0
+    close_reason: str = ""
+
+
+@dataclass
+class IncomingFileUpload:
+    stream_id: int
+    dest_path: Path
+    tmp_path: Path
+    file_obj: Any
+    bytes_written: int = 0
 
 
 class PhoneSession:
@@ -90,6 +113,12 @@ class PhoneSession:
         self._streams: dict[int, ActiveStream] = {}
         self._closed = False
         self._adb_proxies: dict[int, asyncio.AbstractServer] = {}
+        self._screen_stream_id: int | None = None
+        self._screen_task: asyncio.Task[None] | None = None
+        self._screen_bounds: tuple[int, int, int, int] | None = None
+        self._file_send_tasks: dict[int, asyncio.Task[None]] = {}
+        self._file_uploads: dict[int, IncomingFileUpload] = {}
+        self._pending_ctrl: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -101,6 +130,7 @@ class PhoneSession:
             "status": self.status,
             "active_streams": len(self._streams),
             "adb_proxy_ports": sorted(self._adb_proxies.keys()),
+            "screen_sharing": self._screen_task is not None and not self._screen_task.done(),
         }
 
     def _allocate_stream_id(self) -> int:
@@ -137,27 +167,65 @@ class PhoneSession:
             await self._handle_ctrl(frame.json_payload())
             return
 
+        if frame.frame_type == FrameType.STREAM_OPEN:
+            await self._handle_phone_stream_open(frame)
+            return
+
         if frame.frame_type == FrameType.STREAM_OPEN_ACK:
             stream = self._streams.get(frame.stream_id)
             if stream is not None:
                 body = frame.json_payload()
                 stream.open_ok = bool(body.get("ok", False))
                 stream.open_error = body.get("error")
+                stream.open_meta = body
                 stream.open_event.set()
             return
 
         if frame.frame_type == FrameType.STREAM_DATA:
+            # 1. Phone uploading a file to PC
+            upload = self._file_uploads.get(frame.stream_id)
+            if upload is not None:
+                if upload.bytes_written + len(frame.payload) > MAX_FILE_TRANSFER_BYTES:
+                    await self._abort_upload(frame.stream_id, "Upload exceeded size limit")
+                    return
+                try:
+                    upload.file_obj.write(frame.payload)
+                    upload.bytes_written += len(frame.payload)
+                except OSError as exc:
+                    await self._abort_upload(frame.stream_id, str(exc))
+                return
+
+            # 2. PC-initiated stream (ADB proxy or pulling a file from phone)
             stream = self._streams.get(frame.stream_id)
             if stream is not None:
-                try:
-                    stream.local_writer.write(frame.payload)
-                    await stream.local_writer.drain()
-                except OSError:
-                    await self._close_stream(frame.stream_id, notify_peer=True)
+                if stream.file_sink is not None:
+                    try:
+                        stream.file_sink.write(frame.payload)
+                        stream.bytes_received += len(frame.payload)
+                    except OSError:
+                        await self._close_stream(frame.stream_id, notify_peer=True)
+                elif stream.local_writer is not None:
+                    try:
+                        stream.local_writer.write(frame.payload)
+                        await stream.local_writer.drain()
+                    except OSError:
+                        await self._close_stream(frame.stream_id, notify_peer=True)
             return
 
         if frame.frame_type == FrameType.STREAM_CLOSE:
-            await self._close_stream(frame.stream_id, notify_peer=False)
+            reason = frame.payload.decode("utf-8", errors="replace")
+            if frame.stream_id == self._screen_stream_id:
+                await self._stop_screen_share()
+                return
+            if frame.stream_id in self._file_send_tasks:
+                task = self._file_send_tasks.pop(frame.stream_id, None)
+                if task is not None:
+                    task.cancel()
+                return
+            if frame.stream_id in self._file_uploads:
+                await self._finish_upload(frame.stream_id, reason)
+                return
+            await self._close_stream(frame.stream_id, notify_peer=False, reason=reason)
             return
 
     async def _handle_ctrl(self, msg: dict[str, Any]) -> None:
@@ -233,8 +301,67 @@ class PhoneSession:
                 )
             return
 
+        if msg_type == "phone_fs_list_result":
+            fut = self._pending_ctrl.pop(str(req_id or ""), None)
+            if fut is not None and not fut.done():
+                fut.set_result(msg)
+            return
+
+        if msg_type == "screen_monitors":
+            mons = await asyncio.to_thread(list_monitors)
+            await self.mux_writer.write_frame(
+                Frame.ctrl_json(
+                    {
+                        "type": "screen_monitors_result",
+                        "id": req_id,
+                        "ok": True,
+                        "monitors": mons,
+                    }
+                )
+            )
+            return
+
+        if msg_type == "fs_list":
+            if not self.config.file_access_enabled:
+                self.audit.log("file_access_denied", fp=self.fingerprint[:12], op="list")
+                await self.mux_writer.write_frame(
+                    Frame.ctrl_json(
+                        {
+                            "type": "fs_list_result",
+                            "id": req_id,
+                            "ok": False,
+                            "error": "PC file access is disabled. Enable it in Settings or config.json.",
+                        }
+                    )
+                )
+                return
+            rel_path = str(msg.get("path", ""))
+            try:
+                root = get_file_root(self.config.file_access_root)
+                listing = await asyncio.to_thread(list_directory, root, rel_path)
+                self.audit.log("file_list", fp=self.fingerprint[:12], path=listing["path"])
+                await self.mux_writer.write_frame(
+                    Frame.ctrl_json({"type": "fs_list_result", "id": req_id, "ok": True, **listing})
+                )
+            except (FileAccessError, OSError) as exc:
+                self.audit.log("file_list_error", fp=self.fingerprint[:12], path=rel_path, error=str(exc))
+                await self.mux_writer.write_frame(
+                    Frame.ctrl_json(
+                        {"type": "fs_list_result", "id": req_id, "ok": False, "error": str(exc)}
+                    )
+                )
+            return
+
         # Enforce runtime PC control toggles live
-        if msg_type in ("mouse_move", "mouse_click", "mouse_scroll", "key_event", "text_input", "pc_action"):
+        if msg_type in (
+            "mouse_move",
+            "mouse_move_abs",
+            "mouse_click",
+            "mouse_scroll",
+            "key_event",
+            "text_input",
+            "pc_action",
+        ):
             if not self.config.input_enabled:
                 self.audit.log("pc_control_paused", fp=self.fingerprint[:12], msg_type=msg_type)
                 await self.mux_writer.write_frame(
@@ -264,7 +391,7 @@ class PhoneSession:
             return
 
         try:
-            result = self.input_backend.dispatch(msg)
+            result = self.input_backend.dispatch(msg, screen_bounds=self._screen_bounds)
             self.audit.log("pc_control", fp=self.fingerprint[:12], msg_type=msg_type, ok=True)
             if req_id is not None or msg_type == "clipboard_get":
                 await self.mux_writer.write_frame(
@@ -282,6 +409,305 @@ class PhoneSession:
                     {"type": "action_result", "id": req_id, "ok": False, "error": str(exc)}
                 )
             )
+
+    async def _handle_phone_stream_open(self, frame: Frame) -> None:
+        sid = frame.stream_id
+        req = frame.json_payload()
+        target = str(req.get("target", ""))
+
+        if target == "screen":
+            if not self.config.screen_share_enabled:
+                await self.mux_writer.write_frame(
+                    Frame.stream_open_ack(sid, ok=False, error="PC screenshare is disabled in settings")
+                )
+                return
+            await self._stop_screen_share()
+            fps = max(1, min(30, int(req.get("fps", 12))))
+            max_width = max(320, min(1920, int(req.get("max_width", 1280))))
+            quality = max(20, min(95, int(req.get("quality", 65))))
+            monitor = max(0, int(req.get("monitor", 0)))
+            self._screen_stream_id = sid
+            self._screen_task = asyncio.create_task(
+                self._run_screen_stream(sid, fps, max_width, quality, monitor)
+            )
+            return
+
+        if target == "file_get":
+            if not self.config.file_access_enabled:
+                self.audit.log("file_access_denied", fp=self.fingerprint[:12], op="get")
+                await self.mux_writer.write_frame(
+                    Frame.stream_open_ack(sid, ok=False, error="PC file access is disabled")
+                )
+                return
+            rel_path = str(req.get("path", ""))
+            try:
+                root = get_file_root(self.config.file_access_root)
+                target_path = resolve_safe_path(root, rel_path)
+                if not target_path.is_file():
+                    raise FileAccessError(f"File not found: {rel_path}")
+                size = target_path.stat().st_size
+            except (FileAccessError, OSError) as exc:
+                await self.mux_writer.write_frame(Frame.stream_open_ack(sid, ok=False, error=str(exc)))
+                return
+            self.audit.log("file_download", fp=self.fingerprint[:12], path=rel_path, size=size)
+            await self.mux_writer.write_frame(
+                Frame.stream_open_ack(sid, ok=True, extra={"size": size, "name": target_path.name})
+            )
+            self._file_send_tasks[sid] = asyncio.create_task(self._send_file_stream(sid, target_path))
+            return
+
+        if target == "file_put":
+            if not self.config.file_access_enabled:
+                self.audit.log("file_access_denied", fp=self.fingerprint[:12], op="put")
+                await self.mux_writer.write_frame(
+                    Frame.stream_open_ack(sid, ok=False, error="PC file access is disabled")
+                )
+                return
+            rel_path = str(req.get("path", ""))
+            declared_size = int(req.get("size", 0))
+            if declared_size < 0 or declared_size > MAX_FILE_TRANSFER_BYTES:
+                await self.mux_writer.write_frame(
+                    Frame.stream_open_ack(sid, ok=False, error="Upload size exceeds limit")
+                )
+                return
+            try:
+                root = get_file_root(self.config.file_access_root)
+                dest_path = resolve_safe_path(root, rel_path)
+                if dest_path == root or dest_path.is_dir():
+                    raise FileAccessError("Destination must be a file path")
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = dest_path.with_name(f".{dest_path.name}.{secrets.token_hex(4)}.part")
+                fobj = tmp_path.open("wb")
+            except (FileAccessError, OSError) as exc:
+                await self.mux_writer.write_frame(Frame.stream_open_ack(sid, ok=False, error=str(exc)))
+                return
+            self._file_uploads[sid] = IncomingFileUpload(
+                stream_id=sid, dest_path=dest_path, tmp_path=tmp_path, file_obj=fobj
+            )
+            self.audit.log("file_upload_start", fp=self.fingerprint[:12], path=rel_path)
+            await self.mux_writer.write_frame(Frame.stream_open_ack(sid, ok=True))
+            return
+
+        await self.mux_writer.write_frame(
+            Frame.stream_open_ack(sid, ok=False, error=f"Unsupported stream target: {target}")
+        )
+
+    async def _run_screen_stream(
+        self, sid: int, fps: int, max_width: int, quality: int, monitor: int
+    ) -> None:
+        capturer = ScreenCapturer(monitor=monitor, max_width=max_width, quality=quality)
+        interval = 1.0 / float(fps)
+        acked = False
+        try:
+            first = await asyncio.to_thread(capturer.capture_once)
+            self._screen_bounds = capturer.last_bounds
+            mons = await asyncio.to_thread(list_monitors)
+            await self.mux_writer.write_frame(
+                Frame.stream_open_ack(
+                    sid,
+                    ok=True,
+                    extra={
+                        "width": first.width,
+                        "height": first.height,
+                        "monitors": len(mons),
+                    },
+                )
+            )
+            acked = True
+            self.audit.log(
+                "screen_share_started",
+                fp=self.fingerprint[:12],
+                fps=fps,
+                max_width=max_width,
+                monitor=monitor,
+            )
+            await self.mux_writer.write_stream_bytes(sid, first.pack())
+
+            while not self._closed and self._screen_stream_id == sid:
+                if not self.config.screen_share_enabled:
+                    break
+                t0 = time.monotonic()
+                shot = await asyncio.to_thread(capturer.capture_once)
+                self._screen_bounds = capturer.last_bounds
+                await self.mux_writer.write_stream_bytes(sid, shot.pack())
+                elapsed = time.monotonic() - t0
+                if elapsed < interval:
+                    await asyncio.sleep(interval - elapsed)
+        except asyncio.CancelledError:
+            pass
+        except (ScreenCaptureError, OSError, Exception) as exc:
+            LOG.warning("Screenshare error: %s", exc)
+            if not acked and not self._closed:
+                try:
+                    await self.mux_writer.write_frame(
+                        Frame.stream_open_ack(sid, ok=False, error=str(exc))
+                    )
+                except OSError:
+                    pass
+        finally:
+            if self._screen_stream_id == sid:
+                self._screen_stream_id = None
+            if acked and not self._closed:
+                self.audit.log("screen_share_stopped", fp=self.fingerprint[:12])
+                try:
+                    await self.mux_writer.write_frame(Frame.stream_close(sid, "stopped"))
+                except OSError:
+                    pass
+
+    async def _stop_screen_share(self) -> None:
+        self._screen_stream_id = None
+        if self._screen_task is not None:
+            self._screen_task.cancel()
+            try:
+                await self._screen_task
+            except asyncio.CancelledError:
+                pass
+            self._screen_task = None
+
+    async def _send_file_stream(self, sid: int, path: Path) -> None:
+        try:
+            with path.open("rb") as f:
+                while not self._closed:
+                    chunk = await asyncio.to_thread(f.read, 49152)
+                    if not chunk:
+                        break
+                    await self.mux_writer.write_stream_bytes(sid, chunk)
+            if not self._closed:
+                await self.mux_writer.write_frame(Frame.stream_close(sid, "eof"))
+        except asyncio.CancelledError:
+            pass
+        except OSError as exc:
+            if not self._closed:
+                try:
+                    await self.mux_writer.write_frame(Frame.stream_close(sid, f"error:{exc}"))
+                except OSError:
+                    pass
+        finally:
+            self._file_send_tasks.pop(sid, None)
+
+    async def _finish_upload(self, sid: int, reason: str) -> None:
+        upload = self._file_uploads.pop(sid, None)
+        if upload is None:
+            return
+        try:
+            upload.file_obj.close()
+        except OSError:
+            pass
+        if reason in ("", "eof"):
+            try:
+                upload.tmp_path.replace(upload.dest_path)
+                self.audit.log(
+                    "file_upload_done",
+                    fp=self.fingerprint[:12],
+                    path=str(upload.dest_path.name),
+                    size=upload.bytes_written,
+                )
+            except OSError as exc:
+                LOG.warning("Failed finalizing upload %s: %s", upload.dest_path, exc)
+                upload.tmp_path.unlink(missing_ok=True)
+        else:
+            upload.tmp_path.unlink(missing_ok=True)
+
+    async def _abort_upload(self, sid: int, reason: str) -> None:
+        upload = self._file_uploads.pop(sid, None)
+        if upload is not None:
+            try:
+                upload.file_obj.close()
+            except OSError:
+                pass
+            upload.tmp_path.unlink(missing_ok=True)
+        if not self._closed:
+            try:
+                await self.mux_writer.write_frame(Frame.stream_close(sid, f"error:{reason}"))
+            except OSError:
+                pass
+
+    async def phone_fs_list(self, rel_path: str = "", timeout: float = 15.0) -> dict[str, Any]:
+        """Request directory listing from the connected Android phone (requires phone opt-in)."""
+        req_id = secrets.token_hex(8)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending_ctrl[req_id] = fut
+        try:
+            await self.mux_writer.write_frame(
+                Frame.ctrl_json({"type": "phone_fs_list", "id": req_id, "path": rel_path})
+            )
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending_ctrl.pop(req_id, None)
+
+    async def phone_file_pull(self, remote_path: str, local_dest: Path, timeout: float = 120.0) -> dict[str, Any]:
+        """Download a file from the connected Android phone to `local_dest`."""
+        sid = self._allocate_stream_id()
+        done_event = asyncio.Event()
+        local_dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = local_dest.with_name(f".{local_dest.name}.{secrets.token_hex(4)}.part")
+        sink = tmp_dest.open("wb")
+        stream = ActiveStream(
+            stream_id=sid,
+            local_writer=None,
+            file_sink=sink,
+            done_event=done_event,
+        )
+        self._streams[sid] = stream
+        try:
+            await self.mux_writer.write_frame(
+                Frame.stream_open(sid, target="file_get", extra={"path": remote_path})
+            )
+            await asyncio.wait_for(stream.open_event.wait(), timeout=15.0)
+            if not stream.open_ok:
+                sink.close()
+                tmp_dest.unlink(missing_ok=True)
+                return {"ok": False, "error": stream.open_error or "Phone rejected file pull"}
+            await asyncio.wait_for(done_event.wait(), timeout=timeout)
+            sink.close()
+            if stream.close_reason not in ("", "eof"):
+                tmp_dest.unlink(missing_ok=True)
+                return {"ok": False, "error": stream.close_reason}
+            tmp_dest.replace(local_dest)
+            self.audit.log("phone_file_pulled", fp=self.fingerprint[:12], remote=remote_path, bytes=stream.bytes_received)
+            return {"ok": True, "path": str(local_dest), "bytes": stream.bytes_received}
+        except Exception as exc:
+            try:
+                sink.close()
+            except OSError:
+                pass
+            tmp_dest.unlink(missing_ok=True)
+            await self._close_stream(sid, notify_peer=True)
+            return {"ok": False, "error": str(exc)}
+
+    async def phone_file_push(self, local_src: Path, remote_path: str) -> dict[str, Any]:
+        """Upload a local PC file to the connected Android phone's shared folder."""
+        if not local_src.is_file():
+            return {"ok": False, "error": f"Local file not found: {local_src}"}
+        size = local_src.stat().st_size
+        if size > MAX_FILE_TRANSFER_BYTES:
+            return {"ok": False, "error": "File exceeds 512 MiB transfer limit"}
+        sid = self._allocate_stream_id()
+        stream = ActiveStream(stream_id=sid, local_writer=None)
+        self._streams[sid] = stream
+        try:
+            await self.mux_writer.write_frame(
+                Frame.stream_open(sid, target="file_put", extra={"path": remote_path, "size": size})
+            )
+            await asyncio.wait_for(stream.open_event.wait(), timeout=15.0)
+            if not stream.open_ok:
+                return {"ok": False, "error": stream.open_error or "Phone rejected file push"}
+            sent = 0
+            with local_src.open("rb") as f:
+                while not self._closed:
+                    chunk = await asyncio.to_thread(f.read, 49152)
+                    if not chunk:
+                        break
+                    await self.mux_writer.write_stream_bytes(sid, chunk)
+                    sent += len(chunk)
+            await self.mux_writer.write_frame(Frame.stream_close(sid, "eof"))
+            self._streams.pop(sid, None)
+            self.audit.log("phone_file_pushed", fp=self.fingerprint[:12], remote=remote_path, bytes=sent)
+            return {"ok": True, "remote_path": remote_path, "bytes": sent}
+        except Exception as exc:
+            await self._close_stream(sid, notify_peer=True)
+            return {"ok": False, "error": str(exc)}
 
     async def start_adb_proxy(
         self, local_port: int = 0, remote_adb_port: int | None = None
@@ -337,14 +763,18 @@ class PhoneSession:
         self.audit.log("adb_proxy_closed", fp=self.fingerprint[:12], local_port=local_port)
         return True
 
-    async def _close_stream(self, stream_id: int, notify_peer: bool) -> None:
+    async def _close_stream(self, stream_id: int, notify_peer: bool, reason: str = "") -> None:
         stream = self._streams.pop(stream_id, None)
         if stream is not None:
-            stream.local_writer.close()
-            try:
-                await stream.local_writer.wait_closed()
-            except OSError:
-                pass
+            stream.close_reason = reason
+            if stream.done_event is not None:
+                stream.done_event.set()
+            if stream.local_writer is not None:
+                stream.local_writer.close()
+                try:
+                    await stream.local_writer.wait_closed()
+                except OSError:
+                    pass
         if notify_peer and not self._closed:
             try:
                 await self.mux_writer.write_frame(Frame.stream_close(stream_id))
@@ -355,10 +785,20 @@ class PhoneSession:
         if self._closed:
             return
         self._closed = True
+        await self._stop_screen_share()
+        for task in list(self._file_send_tasks.values()):
+            task.cancel()
+        self._file_send_tasks.clear()
+        for sid in list(self._file_uploads.keys()):
+            await self._abort_upload(sid, "disconnected")
+        for fut in self._pending_ctrl.values():
+            if not fut.done():
+                fut.set_exception(ConnectionError("Phone disconnected"))
+        self._pending_ctrl.clear()
         for port in list(self._adb_proxies.keys()):
             await self.stop_adb_proxy(port)
         for sid in list(self._streams.keys()):
-            await self._close_stream(sid, notify_peer=False)
+            await self._close_stream(sid, notify_peer=False, reason="disconnected")
         self.mux_writer.close()
         try:
             await self.mux_writer.wait_closed()
@@ -660,6 +1100,28 @@ class AegisLinkServer:
             closed = await sess.stop_adb_proxy(int(req.get("local_port", 0)))
             return {"ok": closed}
 
+        if cmd == "phone_fs_list":
+            sess = self._select_session(req.get("device"))
+            if sess is None:
+                return {"ok": False, "error": "No matching connected phone found"}
+            return await sess.phone_fs_list(str(req.get("path", "")))
+
+        if cmd == "phone_file_pull":
+            sess = self._select_session(req.get("device"))
+            if sess is None:
+                return {"ok": False, "error": "No matching connected phone found"}
+            remote_path = str(req.get("remote_path", ""))
+            local_dest = Path(str(req.get("local_dest", ""))).expanduser()
+            return await sess.phone_file_pull(remote_path, local_dest)
+
+        if cmd == "phone_file_push":
+            sess = self._select_session(req.get("device"))
+            if sess is None:
+                return {"ok": False, "error": "No matching connected phone found"}
+            local_src = Path(str(req.get("local_src", ""))).expanduser()
+            remote_path = str(req.get("remote_path", ""))
+            return await sess.phone_file_push(local_src, remote_path)
+
         if cmd == "disconnect":
             fp_prefix = str(req.get("fingerprint", "")).lower()
             disconnected = []
@@ -672,7 +1134,9 @@ class AegisLinkServer:
         return {"ok": False, "error": f"Unknown IPC command: {cmd}"}
 
 
-async def send_ipc_request(state_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
+async def send_ipc_request(
+    state_dir: Path, payload: dict[str, Any], timeout: float = 30.0
+) -> dict[str, Any]:
     """Send an authenticated local IPC command to the running AegisLink PC daemon."""
     meta_path = state_dir / "daemon.ipc.json"
     if not meta_path.exists():
@@ -683,7 +1147,7 @@ async def send_ipc_request(state_dir: Path, payload: dict[str, Any]) -> dict[str
         req = {"token": meta["token"], **payload}
         writer.write((json.dumps(req) + "\n").encode("utf-8"))
         await writer.drain()
-        line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+        line = await asyncio.wait_for(reader.readline(), timeout=timeout)
         return json.loads(line.decode("utf-8"))
     finally:
         writer.close()

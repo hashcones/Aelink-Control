@@ -17,6 +17,7 @@ ALLOWED_KEYS = frozenset(
         "tab",
         "backspace",
         "delete",
+        "insert",
         "space",
         "up",
         "down",
@@ -26,6 +27,20 @@ ALLOWED_KEYS = frozenset(
         "end",
         "page_up",
         "page_down",
+        "meta",
+        "print_screen",
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "f12",
         "volume_up",
         "volume_down",
         "volume_mute",
@@ -54,6 +69,12 @@ class InputBackend(abc.ABC):
 
     @abc.abstractmethod
     def move_mouse(self, dx: int, dy: int) -> None: ...
+
+    def move_mouse_abs(
+        self, x_norm: float, y_norm: float, bounds: tuple[int, int, int, int] | None = None
+    ) -> None:
+        """Move cursor to normalized (0..1, 0..1) coordinates within screen or monitor bounds."""
+        pass
 
     @abc.abstractmethod
     def click_mouse(self, button: str, action: str) -> None: ...
@@ -86,13 +107,26 @@ class InputBackend(abc.ABC):
         proc = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=15)
         return {"returncode": proc.returncode, "stdout": proc.stdout[:512]}
 
-    def dispatch(self, msg: dict[str, Any]) -> dict[str, Any]:
+    def dispatch(
+        self,
+        msg: dict[str, Any],
+        screen_bounds: tuple[int, int, int, int] | None = None,
+    ) -> dict[str, Any]:
         """Validate and execute a single CTRL_JSON remote control command."""
         msg_type = str(msg.get("type", ""))
         if msg_type == "mouse_move":
             dx = _clamp_int(msg.get("dx", 0), -MAX_DELTA, MAX_DELTA)
             dy = _clamp_int(msg.get("dy", 0), -MAX_DELTA, MAX_DELTA)
             self.move_mouse(dx, dy)
+            return {"ok": True}
+
+        if msg_type == "mouse_move_abs":
+            try:
+                xn = max(0.0, min(1.0, float(msg.get("x", 0.0))))
+                yn = max(0.0, min(1.0, float(msg.get("y", 0.0))))
+            except (TypeError, ValueError) as exc:
+                raise InputSecurityError("Invalid mouse_move_abs coordinates") from exc
+            self.move_mouse_abs(xn, yn, bounds=screen_bounds)
             return {"ok": True}
 
         if msg_type == "mouse_click":
@@ -177,6 +211,11 @@ class DryRunInputBackend(InputBackend):
     def move_mouse(self, dx: int, dy: int) -> None:
         self.events.append(("mouse_move", (dx, dy)))
 
+    def move_mouse_abs(
+        self, x_norm: float, y_norm: float, bounds: tuple[int, int, int, int] | None = None
+    ) -> None:
+        self.events.append(("mouse_move_abs", (round(x_norm, 4), round(y_norm, 4))))
+
     def click_mouse(self, button: str, action: str) -> None:
         self.events.append(("mouse_click", (button, action)))
 
@@ -213,6 +252,7 @@ class LinuxInputBackend(InputBackend):
         "tab": "Tab",
         "backspace": "BackSpace",
         "delete": "Delete",
+        "insert": "Insert",
         "space": "space",
         "up": "Up",
         "down": "Down",
@@ -222,6 +262,9 @@ class LinuxInputBackend(InputBackend):
         "end": "End",
         "page_up": "Prior",
         "page_down": "Next",
+        "meta": "Super_L",
+        "print_screen": "Print",
+        **{f"f{i}": f"F{i}" for i in range(1, 13)},
         "volume_up": "XF86AudioRaiseVolume",
         "volume_down": "XF86AudioLowerVolume",
         "volume_mute": "XF86AudioMute",
@@ -239,6 +282,14 @@ class LinuxInputBackend(InputBackend):
 
     def move_mouse(self, dx: int, dy: int) -> None:
         self._xdo("mousemove_relative", "--", str(dx), str(dy))
+
+    def move_mouse_abs(
+        self, x_norm: float, y_norm: float, bounds: tuple[int, int, int, int] | None = None
+    ) -> None:
+        if bounds and bounds[2] > 0 and bounds[3] > 0:
+            px = int(round(bounds[0] + x_norm * bounds[2]))
+            py = int(round(bounds[1] + y_norm * bounds[3]))
+            self._xdo("mousemove", "--sync", str(px), str(py))
 
     def click_mouse(self, button: str, action: str) -> None:
         btn = self._BUTTON_MAP[button]
@@ -303,6 +354,7 @@ class WindowsInputBackend(InputBackend):
         "tab": 0x09,
         "backspace": 0x08,
         "delete": 0x2E,
+        "insert": 0x2D,
         "space": 0x20,
         "up": 0x26,
         "down": 0x28,
@@ -312,6 +364,8 @@ class WindowsInputBackend(InputBackend):
         "end": 0x23,
         "page_up": 0x21,
         "page_down": 0x22,
+        "print_screen": 0x2C,
+        **{f"f{i}": 0x6F + i for i in range(1, 13)},
         "volume_mute": 0xAD,
         "volume_down": 0xAE,
         "volume_up": 0xAF,
@@ -326,6 +380,20 @@ class WindowsInputBackend(InputBackend):
 
     def move_mouse(self, dx: int, dy: int) -> None:
         ctypes.windll.user32.mouse_event(0x0001, dx, dy, 0, 0)  # type: ignore[attr-defined]
+
+    def move_mouse_abs(
+        self, x_norm: float, y_norm: float, bounds: tuple[int, int, int, int] | None = None
+    ) -> None:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        if bounds and bounds[2] > 0 and bounds[3] > 0:
+            left, top, width, height = bounds
+        else:
+            left, top = 0, 0
+            width = int(user32.GetSystemMetrics(0)) or 1920
+            height = int(user32.GetSystemMetrics(1)) or 1080
+        px = int(round(left + x_norm * max(1, width - 1)))
+        py = int(round(top + y_norm * max(1, height - 1)))
+        user32.SetCursorPos(px, py)
 
     def click_mouse(self, button: str, action: str) -> None:
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]

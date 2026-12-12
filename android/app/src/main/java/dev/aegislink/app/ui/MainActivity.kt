@@ -33,6 +33,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DesktopWindows
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PhoneAndroid
@@ -189,8 +191,9 @@ private fun AegisLinkAppScreen(
     initialPairingUri: String?,
 ) {
     val tunnelState by AegisTunnelService.state.collectAsState()
-    var selectedTab by remember { mutableIntStateOf(if (vault.isPaired()) 0 else 3) }
     var isPaired by remember { mutableStateOf(vault.isPaired()) }
+    var selectedTab by remember { mutableIntStateOf(if (vault.isPaired()) 0 else 4) }
+    var showPairingSubTab by remember { mutableStateOf(!vault.isPaired() || initialPairingUri != null) }
     var appConfig by remember { mutableStateOf(vault.loadAppConfig()) }
 
     fun persistConfig(updated: AppConfig) {
@@ -210,8 +213,8 @@ private fun AegisLinkAppScreen(
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.PhoneAndroid, contentDescription = "scrcpy") },
-                    label = { Text("scrcpy") },
+                    icon = { Icon(Icons.Default.DesktopWindows, contentDescription = "PC Screen") },
+                    label = { Text("Screen") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
@@ -221,50 +224,104 @@ private fun AegisLinkAppScreen(
                             AegisTunnelService.requestPcConfig()
                         }
                     },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                    label = { Text("Settings") },
+                    icon = { Icon(Icons.Default.Folder, contentDescription = "Files") },
+                    label = { Text("Files") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
-                    icon = { Icon(Icons.Default.Security, contentDescription = "Pairing") },
-                    label = { Text("Pairing") },
+                    icon = { Icon(Icons.Default.PhoneAndroid, contentDescription = "scrcpy") },
+                    label = { Text("scrcpy") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 4,
+                    onClick = {
+                        selectedTab = 4
+                        if (tunnelState.connectionState == ConnectionState.CONNECTED) {
+                            AegisTunnelService.requestPcConfig()
+                        }
+                    },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings") },
                 )
             }
         },
     ) { padding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(padding),
         ) {
-            TunnelStatusHeader(state = tunnelState, isPaired = isPaired)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TunnelStatusHeader(state = tunnelState, isPaired = isPaired)
 
-            when (selectedTab) {
-                0 -> PcRemoteTab(state = tunnelState, appConfig = appConfig)
-                1 -> RemoteScrcpyTab(
-                    vault = vault,
-                    state = tunnelState,
-                    appConfig = appConfig,
-                    onConfigChange = ::persistConfig,
-                )
-                2 -> AllSettingsTab(
-                    state = tunnelState,
-                    appConfig = appConfig,
-                    isPaired = isPaired,
-                    onConfigChange = ::persistConfig,
-                )
-                3 -> PairingSecurityTab(
-                    vault = vault,
-                    initialUri = initialPairingUri,
-                    onPairingChanged = { paired ->
-                        isPaired = paired
-                        appConfig = vault.loadAppConfig()
-                        if (paired) selectedTab = 0
-                    },
+                when (selectedTab) {
+                    0 -> PcRemoteTab(state = tunnelState, appConfig = appConfig)
+                    1 -> PcScreenShareTab(state = tunnelState, appConfig = appConfig)
+                    2 -> FileAccessTab(
+                        state = tunnelState,
+                        appConfig = appConfig,
+                        onConfigChange = ::persistConfig,
+                    )
+                    3 -> RemoteScrcpyTab(
+                        vault = vault,
+                        state = tunnelState,
+                        appConfig = appConfig,
+                        onConfigChange = ::persistConfig,
+                    )
+                    4 -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = !showPairingSubTab,
+                                onClick = { showPairingSubTab = false },
+                                label = { Text("Settings") },
+                            )
+                            FilterChip(
+                                selected = showPairingSubTab,
+                                onClick = { showPairingSubTab = true },
+                                leadingIcon = { Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                label = { Text("Pairing & Keys") },
+                            )
+                        }
+                        if (showPairingSubTab) {
+                            PairingSecurityTab(
+                                vault = vault,
+                                initialUri = initialPairingUri,
+                                onPairingChanged = { paired ->
+                                    isPaired = paired
+                                    appConfig = vault.loadAppConfig()
+                                    if (paired) {
+                                        showPairingSubTab = false
+                                        selectedTab = 0
+                                    }
+                                },
+                            )
+                        } else {
+                            AllSettingsTab(
+                                state = tunnelState,
+                                appConfig = appConfig,
+                                isPaired = isPaired,
+                                onConfigChange = ::persistConfig,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Gesture-invoked, auto-hiding Windows shortcuts tray on Remote & Screen tabs
+            if (selectedTab == 0 || selectedTab == 1) {
+                WindowsShortcutsOverlay(
+                    enabled = tunnelState.connectionState == ConnectionState.CONNECTED,
+                    hapticEnabled = appConfig.hapticFeedback,
                 )
             }
         }
@@ -937,6 +994,18 @@ private fun AllSettingsTab(
                     subtitle = "Enable reading/writing the PC clipboard over mTLS.",
                     checked = cfg.clipboardSyncEnabled,
                     onCheckedChange = { AegisTunnelService.updatePcConfig(JSONObject().put("clipboard_sync_enabled", it)) },
+                )
+                SettingSwitchRow(
+                    title = "Allow PC Screen Share",
+                    subtitle = "Permit streaming the PC display to this Android device over mTLS.",
+                    checked = cfg.screenShareEnabled,
+                    onCheckedChange = { AegisTunnelService.updatePcConfig(JSONObject().put("screen_share_enabled", it)) },
+                )
+                SettingSwitchRow(
+                    title = "Allow PC File Access (Opt-In)",
+                    subtitle = "Permit browsing, downloading, and uploading PC files under the configured root.",
+                    checked = cfg.fileAccessEnabled,
+                    onCheckedChange = { AegisTunnelService.updatePcConfig(JSONObject().put("file_access_enabled", it)) },
                 )
                 SettingSwitchRow(
                     title = "PC Security Audit Logging",
