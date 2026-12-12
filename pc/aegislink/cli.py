@@ -13,6 +13,7 @@ from . import __version__
 from .config import PCConfig
 from .daemon import AegisLinkServer, send_ipc_request
 from .input_backend import create_default_input_backend
+from .ngrok_tunnel import NgrokEndpoint, NgrokError, NgrokTunnelManager
 from .pairing import PairingServer
 from .pki import PKIManager
 from .relay import ZeroKnowledgeRelay
@@ -80,6 +81,46 @@ def cmd_pair(args: argparse.Namespace) -> int:
     return asyncio.run(_run())
 
 
+async def _ngrok_pairing(args, pki, cfg, ngrok: NgrokTunnelManager, main_ep: NgrokEndpoint) -> None:
+    """Run a one-time pairing session reachable through a second ngrok TCP tunnel."""
+    server = PairingServer(
+        pki=pki,
+        bind_host="127.0.0.1",  # only reachable via the ngrok tunnel
+        pair_port=0,
+        tunnel_port=main_ep.public_port,
+        advertise_host=main_ep.public_host,
+        pc_name=args.name or cfg.pc_name,
+        ttl_seconds=args.ttl,
+    )
+    session = await server.start()
+    try:
+        pair_ep = await ngrok.open_tcp("aegislink-pair", server.bound_pair_port)
+    except NgrokError as exc:
+        print(f"[ngrok] Could not open pairing tunnel: {exc}", file=sys.stderr)
+        await server.stop()
+        return
+    if pair_ep.public_host != main_ep.public_host:
+        print(
+            f"[ngrok] Warning: pairing tunnel host {pair_ep.public_host} differs from {main_ep.public_host}; "
+            "the app uses one host for both, pairing may fail.",
+            file=sys.stderr,
+        )
+    session.pair_port = pair_ep.public_port
+    uri = session.pairing_uri()
+    print("\n=== AegisLink One-Time Pairing (via ngrok) ===")
+    print(f"Expires in {args.ttl}s | Single-use token | TLS 1.3 pinned")
+    _print_qr_if_available(uri)
+    print(f"\nPairing URI (scan QR or paste in AegisLink Android app):\n{uri}\n")
+    try:
+        res = await server.wait_for_pairing()
+        if res is None:
+            print("Pairing timed out with no device enrolled.")
+        else:
+            print(f"Paired successfully: {res['device_name']} ({res['fingerprint'][:16]}...)")
+    finally:
+        await ngrok.close_tunnel("aegislink-pair")
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     pki = PKIManager(Path(args.state_dir))
     if not pki.is_initialized():
@@ -114,9 +155,33 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print(f"  IPC Control: 127.0.0.1:{server.bound_ipc_port}")
         print(f"  Relay Mode:  {'ON -> ' + cfg.relay.host if cfg.relay.enabled else 'OFF (Direct)'}")
         print(f"  Dry-run:     {cfg.dry_run}")
+
+        ngrok: NgrokTunnelManager | None = None
+        pair_task: asyncio.Task | None = None
         try:
+            if args.ngrok:
+                ngrok = NgrokTunnelManager(ngrok_bin=args.ngrok_bin)
+                try:
+                    await ngrok.start()
+                    ep = await ngrok.open_tcp("aegislink", server.bound_port, args.ngrok_remote_addr)
+                except NgrokError as exc:
+                    print(f"[ngrok] {exc}", file=sys.stderr)
+                    raise SystemExit(1)
+                print(f"  ngrok TCP:   {ep.address}  ->  127.0.0.1:{server.bound_port}")
+                print(
+                    f"  On the phone: Settings > Connection & Transport > Host = {ep.public_host}, "
+                    f"Port = {ep.public_port}, Relay Mode OFF, then 'Save & Reconnect Tunnel'."
+                )
+                if not args.ngrok_remote_addr:
+                    print("  (Free ngrok addresses change on every restart; use --ngrok-remote-addr with a reserved TCP address to keep it fixed.)")
+                if args.ngrok_pair:
+                    pair_task = asyncio.create_task(_ngrok_pairing(args, pki, cfg, ngrok, ep))
             await asyncio.Event().wait()
         finally:
+            if pair_task:
+                pair_task.cancel()
+            if ngrok:
+                await ngrok.stop()
             await server.stop()
 
     try:
@@ -229,6 +294,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--ipc-port", type=int, default=None)
     p_serve.add_argument("--name", help="Friendly PC name")
     p_serve.add_argument("--dry-run", action="store_true", help="Log PC control inputs without sending OS events")
+    p_serve.add_argument("--ngrok", action="store_true", help="Expose the daemon through an ngrok TCP tunnel")
+    p_serve.add_argument("--ngrok-pair", action="store_true", help="With --ngrok: also start a one-time pairing session over ngrok")
+    p_serve.add_argument("--ngrok-remote-addr", help="Reserved ngrok TCP address to use (e.g. 1.tcp.ngrok.io:20000)")
+    p_serve.add_argument("--ngrok-bin", help="Path to the ngrok executable (default: from PATH)")
+    p_serve.add_argument("--ttl", type=int, default=300, help="Pairing token TTL in seconds (with --ngrok-pair)")
     p_serve.set_defaults(func=cmd_serve)
 
     p_status = sub.add_parser("status", help="Show connected phones, synced config, and ADB tunnel status")

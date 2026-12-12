@@ -160,3 +160,24 @@ aegislink revoke <fingerprint_prefix>
 ```bash
 python3 -m unittest discover -s pc/tests -v
 ```
+
+---
+
+## Connecting Over the Internet with an ngrok Tunnel
+
+If the phone can't reach the PC directly (CGNAT, mobile data, firewall, different network), the PC can expose its mTLS daemon through an **ngrok TCP tunnel**. ngrok only forwards encrypted bytes: TLS 1.3 + mTLS still terminate on your PC and the app pins the certificate fingerprints, so ngrok can't read or change your traffic.
+
+1. Install the [ngrok agent](https://ngrok.com/download) and add your token: `ngrok config add-authtoken <TOKEN>` (or set `NGROK_AUTHTOKEN`). ngrok only allows TCP tunnels on verified accounts.
+2. **Pair for the first time over ngrok** (this starts the daemon, the tunnel and a one-time pairing QR/URI):
+   ```bash
+   aegislink serve --ngrok --ngrok-pair
+   ```
+   Scan the QR code or paste the URI in the Android app. Leave the command running.
+3. **Every time after that**:
+   ```bash
+   aegislink serve --ngrok
+   ```
+   The command prints `ngrok TCP: X.tcp.ngrok.io:NNNNN`. On free plans this address **changes on every restart**, so enter the new host and port in the app under *Settings → Connection & Transport*, turn Relay Mode off, and tap **Save & Reconnect Tunnel**. You don't need to pair again.
+4. To keep the address the same, reserve a TCP address in the ngrok dashboard and pass it in: `aegislink serve --ngrok --ngrok-remote-addr 1.tcp.ngrok.io:20000`.
+
+Options: `--ngrok-bin <path>` (if ngrok isn't on PATH), `--ttl <seconds>` (how long the pairing token lasts with `--ngrok-pair`).

@@ -73,6 +73,7 @@ class PairingServer:
         advertise_host: str | None = None,
         pc_name: str | None = None,
         ttl_seconds: int = 300,
+        advertise_pair_port: int | None = None,
     ) -> None:
         self.pki = pki
         self.bind_host = bind_host
@@ -81,6 +82,8 @@ class PairingServer:
         self.advertise_host = _pick_default_host(advertise_host)
         self.pc_name = pc_name or socket.gethostname() or "AegisLink-PC"
         self.ttl_seconds = ttl_seconds
+        # Public pairing port when behind a tunnel (e.g. ngrok); defaults to the bound port.
+        self.advertise_pair_port = advertise_pair_port
         self._server: asyncio.AbstractServer | None = None
         self._done_event = asyncio.Event()
         self.paired_result: dict[str, Any] | None = None
@@ -96,11 +99,12 @@ class PairingServer:
             limit=65536,
         )
         actual_port = self._server.sockets[0].getsockname()[1]
+        self.bound_pair_port = actual_port
         self.session = PairingSession(
             token=secrets.token_hex(32),
             host=self.advertise_host,
             tunnel_port=self.tunnel_port,
-            pair_port=actual_port,
+            pair_port=self.advertise_pair_port or actual_port,
             server_fingerprint=self.pki.server_fingerprint(),
             ca_fingerprint=self.pki.ca_fingerprint(),
             pc_name=self.pc_name,
