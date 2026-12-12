@@ -44,7 +44,7 @@ jobs:
           pip install 'pyinstaller==6.11.1'
       - name: Compile standalone native executable
         working-directory: pc
-        run: pyinstaller --clean --noconfirm aegislink.spec
+        run: pyinstaller --clean --noconfirm --onefile --noupx --windowed aegislink.spec
       - name: Smoke-test compiled executable
         shell: bash
         run: |
