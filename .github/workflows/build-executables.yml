@@ -22,16 +22,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            artifact_name: aegislink-windows-x64
-            built_file: pc/dist/aegislink/aegislink.exe
-          - os: ubuntu-latest
-            artifact_name: aegislink-linux-x64
-            built_file: pc/dist/aegislink
-          - os: macos-latest
-            artifact_name: aegislink-macos-arm64
-            built_file: pc/dist/aegislink
+       include:
+       - os: windows-latest
+         artifact_name: aegislink-windows-x64
+         built_file: pc/dist/aegislink/aegislink.exe
+       - os: ubuntu-latest
+         artifact_name: aegislink-linux-x64
+         built_file: pc/dist/aegislink/aegislink
+       - os: macos-latest
+         artifact_name: aegislink-macos-arm64
+         built_file: pc/dist/aegislink/aegislink
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -50,14 +50,7 @@ jobs:
 
       - name: Smoke-test compiled executable
         shell: bash
-        run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            cd pc/dist/aegislink
-            ./aegislink.exe --help
-            cd ../../..
-          else
-            ./${{ matrix.built_file }} --help
-          fi
+        run: ./"${{ matrix.built_file }}" --help
 
       - name: Package executable
         shell: bash
