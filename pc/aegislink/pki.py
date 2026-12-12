@@ -8,9 +8,11 @@ import hashlib
 import ipaddress
 import json
 import os
+import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -20,17 +22,87 @@ class PKIError(Exception):
     """Raised when certificate generation, signing, or validation fails."""
 
 
+def _find_openssl() -> str | None:
+    """Locate the OpenSSL CLI, including common Windows install paths not on PATH."""
+    env_bin = os.environ.get("AEGISLINK_OPENSSL")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+
+    found = shutil.which("openssl")
+    if found:
+        return found
+
+    if sys.platform == "win32":
+        candidates: list[Path] = []
+        git_bin = shutil.which("git")
+        if git_bin:
+            # e.g. C:\Program Files\Git\cmd\git.exe -> C:\Program Files\Git\usr\bin\openssl.exe
+            git_root = Path(git_bin).resolve().parent.parent
+            candidates.extend(
+                [
+                    git_root / "usr" / "bin" / "openssl.exe",
+                    git_root / "mingw64" / "bin" / "openssl.exe",
+                ]
+            )
+        for env_var in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(env_var)
+            if base:
+                b = Path(base)
+                candidates.extend(
+                    [
+                        b / "Git" / "usr" / "bin" / "openssl.exe",
+                        b / "Git" / "mingw64" / "bin" / "openssl.exe",
+                        b / "OpenSSL-Win64" / "bin" / "openssl.exe",
+                        b / "OpenSSL-Win32" / "bin" / "openssl.exe",
+                        b / "OpenSSL" / "bin" / "openssl.exe",
+                    ]
+                )
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "Programs" / "Git" / "usr" / "bin" / "openssl.exe")
+        user_profile = os.environ.get("USERPROFILE")
+        if user_profile:
+            candidates.append(Path(user_profile) / "scoop" / "shims" / "openssl.exe")
+        candidates.extend(
+            [
+                Path(r"C:\OpenSSL-Win64\bin\openssl.exe"),
+                Path(r"C:\ProgramData\chocolatey\bin\openssl.exe"),
+                Path(r"C:\msys64\usr\bin\openssl.exe"),
+            ]
+        )
+        for path in candidates:
+            if path.is_file():
+                return str(path)
+
+    return None
+
+
+def _has_cryptography() -> bool:
+    try:
+        import cryptography.x509  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
 def _run_openssl(args: list[str], input_bytes: bytes | None = None) -> bytes:
+    openssl_bin = _find_openssl()
+    if not openssl_bin:
+        raise PKIError(
+            "OpenSSL CLI ('openssl') was not found on PATH and the Python 'cryptography' "
+            "package is not installed. Install Git for Windows / OpenSSL (or set AEGISLINK_OPENSSL)."
+        )
     try:
         proc = subprocess.run(
-            ["openssl", *args],
+            [openssl_bin, *args],
             input=input_bytes,
             capture_output=True,
             check=True,
         )
         return proc.stdout
     except FileNotFoundError as exc:
-        raise PKIError("OpenSSL CLI ('openssl') is required but was not found on PATH.") from exc
+        raise PKIError(f"OpenSSL CLI ('{openssl_bin}') could not be executed.") from exc
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace").strip()
         raise PKIError(f"OpenSSL failed ({' '.join(args[:3])}): {stderr}") from exc
@@ -208,6 +280,13 @@ class PKIManager:
         cn = (pc_name or socket.gethostname() or "AegisLink-PC").replace("/", "_")
         dns_names, ip_addrs = detect_local_sans(extra_hosts)
 
+        if _find_openssl() is None and _has_cryptography():
+            self._init_pki_cryptography(cn, dns_names, ip_addrs)
+            return {
+                "ca_fingerprint": self.ca_fingerprint(),
+                "server_fingerprint": self.server_fingerprint(),
+            }
+
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             ca_cfg = tmp / "ca.cnf"
@@ -306,12 +385,150 @@ class PKIManager:
             "server_fingerprint": self.server_fingerprint(),
         }
 
+    def _init_pki_cryptography(self, cn: str, dns_names: list[str], ip_addrs: list[str]) -> None:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        not_before = now - datetime.timedelta(minutes=5)
+
+        ca_key = ec.generate_private_key(ec.SECP256R1())
+        ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"AegisLink Local CA ({cn})")])
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(ca_name)
+            .issuer_name(ca_name)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(not_before)
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=False,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+            .sign(ca_key, hashes.SHA256())
+        )
+        self.ca_key.write_bytes(
+            ca_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            )
+        )
+        _chmod_private(self.ca_key)
+        self.ca_cert.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+
+        server_key = ec.generate_private_key(ec.SECP256R1())
+        server_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+        sans: list[x509.GeneralName] = [x509.DNSName(d) for d in dns_names] + [
+            x509.IPAddress(ipaddress.ip_address(ip)) for ip in ip_addrs
+        ]
+        server_cert = (
+            x509.CertificateBuilder()
+            .subject_name(server_name)
+            .issuer_name(ca_name)
+            .public_key(server_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(not_before)
+            .not_valid_after(now + datetime.timedelta(days=1825))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=True,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+            .sign(ca_key, hashes.SHA256())
+        )
+        self.server_key.write_bytes(
+            server_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            )
+        )
+        _chmod_private(self.server_key)
+        self.server_cert.write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
+
+    def _sign_client_csr_cryptography(self, csr_pem: bytes, days: int) -> bytes:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.x509.oid import ExtendedKeyUsageOID
+
+        try:
+            csr = x509.load_pem_x509_csr(csr_pem)
+        except Exception as exc:
+            raise PKIError(f"Invalid PEM CSR: {exc}") from exc
+        if not csr.is_signature_valid:
+            raise PKIError("CSR signature verification failed.")
+
+        ca_cert = x509.load_pem_x509_certificate(self.ca_cert.read_bytes())
+        ca_key = serialization.load_pem_private_key(self.ca_key.read_bytes(), password=None)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(csr.subject)
+            .issuer_name(ca_cert.subject)
+            .public_key(csr.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(days=days))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+            .sign(ca_key, hashes.SHA256())
+        )
+        return cert.public_bytes(serialization.Encoding.PEM)
+
     def sign_client_csr(self, csr_pem: bytes, device_name: str, days: int = 1825) -> tuple[bytes, str]:
         """Validate and sign an Android client CSR using the local CA, returning (cert_pem, sha256)."""
         if not self.is_initialized():
             raise PKIError("PKI is not initialized. Run 'aegislink init' first.")
         if b"BEGIN CERTIFICATE REQUEST" not in csr_pem:
             raise PKIError("Invalid PEM CSR.")
+
+        if _find_openssl() is None and _has_cryptography():
+            cert_pem = self._sign_client_csr_cryptography(csr_pem, days)
+            fp = cert_fingerprint_sha256(cert_pem_to_der(cert_pem))
+            self.trusted_store.add_device(fp, device_name)
+            return cert_pem, fp
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -362,6 +579,25 @@ class PKIManager:
     def generate_client_key_and_csr(self, device_name: str) -> tuple[bytes, bytes]:
         """Utility for tests/CLI clients: generate ECDSA P-256 private key PEM and CSR PEM."""
         safe_cn = device_name.replace("/", "_")[:60] or "Android-Client"
+        if _find_openssl() is None and _has_cryptography():
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.x509.oid import NameOID
+
+            key = ec.generate_private_key(ec.SECP256R1())
+            csr = (
+                x509.CertificateSigningRequestBuilder()
+                .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, safe_cn)]))
+                .sign(key, hashes.SHA256())
+            )
+            key_pem = key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            )
+            return key_pem, csr.public_bytes(serialization.Encoding.PEM)
+
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             key_file = tmp / "client.key"

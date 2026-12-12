@@ -11,7 +11,7 @@ try {
     if (-not (Test-Path ".venv-build")) {
         python -m venv .venv-build
     }
-    & .\.venv-build\Scripts\python.exe -m pip install --upgrade pip pyinstaller qrcode
+    & .\.venv-build\Scripts\python.exe -m pip install --upgrade pip pyinstaller qrcode cryptography
     & .\.venv-build\Scripts\pyinstaller.exe --clean --noconfirm aegislink.spec
     Write-Host "`nBuilt standalone Windows executable: $PcDir\dist\aegislink.exe" -ForegroundColor Green
     & .\dist\aegislink.exe --help

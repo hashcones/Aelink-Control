@@ -13,6 +13,7 @@ dependencies = []
 [project.optional-dependencies]
 qr = ["qrcode>=7.4"]
 input = ["pynput>=1.7"]
+pki = ["cryptography>=42.0"]
 
 [project.scripts]
 aegislink = "aegislink.cli:main"

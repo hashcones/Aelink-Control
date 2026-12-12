@@ -14,7 +14,7 @@ fi
 if ! command -v pyinstaller >/dev/null 2>&1; then
     echo "Installing PyInstaller into local build venv (.venv-build)..."
     python3 -m venv .venv-build
-    .venv-build/bin/pip install --upgrade pip pyinstaller qrcode
+    .venv-build/bin/pip install --upgrade pip pyinstaller qrcode cryptography
     .venv-build/bin/pyinstaller --clean --noconfirm aegislink.spec
 else
     pyinstaller --clean --noconfirm aegislink.spec
