@@ -1,17 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec to compile AegisLink PC Companion into a standalone native executable.
+"""PyInstaller spec for the AegisLink PC Companion.
 
-Produces:
-  - Windows: dist/aegislink.exe  (zero Python installation required on target PC)
-  - Linux:   dist/aegislink      (standalone ELF x64/arm64 binary)
-  - macOS:   dist/aegislink      (standalone Mach-O binary)
+The Windows build uses directory mode to avoid extracting python311.dll and
+other bundled files to a temporary _MEI directory.
 """
 
 from PyInstaller.utils.hooks import collect_submodules
 
 block_cipher = None
 
-a = Analysis(
+analyze = Analysis(
     ["aegislink_entry.py"],
     pathex=["."],
     binaries=[],
@@ -27,25 +25,33 @@ a = Analysis(
     noarchive=False,
 )
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(analyze.pure, analyze.zipped_data, cipher=block_cipher)
 
 exe = EXE(
     pyz,
-    a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
+    analyze.scripts,
     [],
+    exclude_binaries=True,
     name="aegislink",
     debug=False,
     bootloader_ignore_signals=False,
-    strip=True,
+    strip=False,
     upx=False,
-    runtime_tmpdir=None,
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    analyze.binaries,
+    analyze.zipfiles,
+    analyze.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="aegislink",
 )
