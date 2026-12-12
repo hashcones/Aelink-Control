@@ -66,4 +66,11 @@ dependencies {
     // BouncyCastle for standards-compliant ECDSA P-256 PKCS#10 CSR generation
     implementation("org.bouncycastle:bcprov-jdk18on:1.79")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.79")
+
+    // FragmentActivity / Activity Result API compatibility required by release lint.
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
+
+   // Annotation types referenced by the Tink dependency during R8 shrinking.
+    implementation("com.google.errorprone:error_prone_annotations:2.36.0")
+    implementation("com.google.code.findbugs:jsr305:3.0.2")
 }
