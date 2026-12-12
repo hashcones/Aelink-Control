@@ -39,7 +39,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install PyInstaller & optional QR support
-        run: python -m pip install --upgrade pip pyinstaller qrcode
+        run: |
+          python -m pip install --upgrade pip qrcode
+          pip install 'pyinstaller==6.11.1'
       - name: Compile standalone native executable
         working-directory: pc
         run: pyinstaller --clean --noconfirm aegislink.spec
