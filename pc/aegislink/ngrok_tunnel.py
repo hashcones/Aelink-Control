@@ -54,6 +54,7 @@ class NgrokTunnelManager:
         self._api: str | None = None
         self._log_task: asyncio.Task | None = None
         self.endpoints: dict[str, NgrokEndpoint] = {}
+        self.last_error: str = ""
 
     async def start(self) -> None:
         if not self.ngrok_bin:
@@ -109,7 +110,10 @@ class NgrokTunnelManager:
             except ValueError:
                 continue
             if rec.get("lvl") in ("eror", "crit", "warn"):
-                log.warning("ngrok: %s %s", rec.get("msg"), rec.get("err", ""))
+                err = rec.get("err")
+                if err and err != "<nil>":
+                    self.last_error = str(err)
+                log.debug("ngrok: %s %s", rec.get("msg"), rec.get("err", ""))
 
     def _request(self, method: str, path: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
@@ -127,7 +131,7 @@ class NgrokTunnelManager:
                 detail = json.loads(detail).get("msg", detail)
             except ValueError:
                 pass
-            raise NgrokError(f"ngrok API error ({exc.code}): {detail}") from None
+            raise NgrokError(f"ngrok API error ({exc.code}): {detail}", exc.code) from None
 
     async def open_tcp(self, name: str, local_port: int, remote_addr: str | None = None) -> NgrokEndpoint:
         if not self._api:
@@ -135,7 +139,24 @@ class NgrokTunnelManager:
         body: dict = {"name": name, "proto": "tcp", "addr": f"127.0.0.1:{local_port}"}
         if remote_addr:
             body["remote_addr"] = remote_addr
-        res = await asyncio.to_thread(self._request, "POST", "/tunnels", body)
+        # The agent answers 503 until its session with the ngrok cloud is established.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 30
+        while True:
+            if self._proc is None or self._proc.returncode is not None:
+                raise NgrokError(f"ngrok agent exited: {self.last_error or 'unknown error'}")
+            try:
+                res = await asyncio.to_thread(self._request, "POST", "/tunnels", body)
+                break
+            except NgrokError as exc:
+                code = exc.args[1] if len(exc.args) > 1 else None
+                if code != 503 or loop.time() > deadline:
+                    hint = f" (last ngrok error: {self.last_error})" if self.last_error else ""
+                    raise NgrokError(
+                        f"{exc.args[0]}{hint}. Check your authtoken (`ngrok config add-authtoken <token>`), "
+                        "that your account is verified for TCP tunnels, and your internet connection."
+                    ) from None
+                await asyncio.sleep(1)
         url = urllib.parse.urlparse(res.get("public_url", ""))
         if url.scheme != "tcp" or not url.hostname or not url.port:
             raise NgrokError(f"Unexpected ngrok tunnel response: {res}")
