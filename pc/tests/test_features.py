@@ -41,6 +41,42 @@ class TestFileTransferSecurity(unittest.TestCase):
         self.assertTrue(cfg.file_access_enabled)
         self.assertFalse(cfg.screen_share_enabled)
 
+    def test_passphrase_encrypted_keys_openssl_and_cryptography(self) -> None:
+        from aegislink import pki as pki_mod
+
+        for use_crypto_only in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                mgr = PKIManager(Path(tmp))
+                patcher = (
+                    mock.patch.object(pki_mod, "_find_openssl", return_value=None)
+                    if use_crypto_only
+                    else mock.MagicMock()
+                )
+                with patcher:
+                    info = mgr.init_pki(pc_name="VaultPC")
+                    self.assertFalse(mgr.has_encrypted_keys())
+
+                    # Encrypt existing keys in place without changing cert fingerprints
+                    mgr.set_passphrase("s3cr3t-pass!")
+                    self.assertTrue(mgr.has_encrypted_keys())
+                    self.assertEqual(mgr.ca_fingerprint(), info["ca_fingerprint"])
+                    self.assertEqual(mgr.server_fingerprint(), info["server_fingerprint"])
+                    self.assertFalse(mgr.verify_passphrase("wrong-pass"))
+                    self.assertTrue(mgr.verify_passphrase("s3cr3t-pass!"))
+
+                    # Sign a client CSR and build server SSLContext using encrypted keys
+                    _, csr_pem = mgr.generate_client_key_and_csr("Pixel")
+                    cert_pem, fp = mgr.sign_client_csr(csr_pem, "Pixel")
+                    self.assertEqual(len(fp), 64)
+                    self.assertIn(b"BEGIN CERTIFICATE", cert_pem)
+                    mgr.create_server_ssl_context(require_client_cert=True)
+
+                    # Rotate passphrase, then remove it
+                    mgr.set_passphrase("new-pass!", current_passphrase="s3cr3t-pass!")
+                    self.assertTrue(mgr.verify_passphrase("new-pass!"))
+                    mgr.set_passphrase(None, current_passphrase="new-pass!")
+                    self.assertFalse(mgr.has_encrypted_keys())
+
 
 class TestScreenshareShortcutsAndFilesOverMtls(unittest.IsolatedAsyncioTestCase):
     async def test_screenshare_shortcuts_and_file_transfer_e2e(self) -> None:

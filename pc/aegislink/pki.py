@@ -86,19 +86,36 @@ def _has_cryptography() -> bool:
         return False
 
 
-def _run_openssl(args: list[str], input_bytes: bytes | None = None) -> bytes:
+def is_pem_key_encrypted(path: Path) -> bool:
+    """Return True if a PEM private key file is encrypted at rest."""
+    if not path.exists():
+        return False
+    head = path.read_bytes()[:256]
+    return b"ENCRYPTED PRIVATE KEY" in head or b"Proc-Type: 4,ENCRYPTED" in head
+
+
+def _run_openssl(
+    args: list[str],
+    input_bytes: bytes | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> bytes:
     openssl_bin = _find_openssl()
     if not openssl_bin:
         raise PKIError(
             "OpenSSL CLI ('openssl') was not found on PATH and the Python 'cryptography' "
             "package is not installed. Install Git for Windows / OpenSSL (or set AEGISLINK_OPENSSL)."
         )
+    env = None
+    if extra_env:
+        env = os.environ.copy()
+        env.update(extra_env)
     try:
         proc = subprocess.run(
             [openssl_bin, *args],
             input=input_bytes,
             capture_output=True,
             check=True,
+            env=env,
         )
         return proc.stdout
     except FileNotFoundError as exc:
@@ -242,7 +259,7 @@ class TrustedDeviceStore:
 class PKIManager:
     """Manages the local ECDSA P-256 CA and server/client certificates for AegisLink."""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, passphrase: str | None = None) -> None:
         self.state_dir = state_dir
         self.pki_dir = state_dir / "pki"
         self.ca_key = self.pki_dir / "ca.key"
@@ -250,12 +267,90 @@ class PKIManager:
         self.server_key = self.pki_dir / "pc.key"
         self.server_cert = self.pki_dir / "pc.crt"
         self.trusted_store = TrustedDeviceStore(state_dir / "trusted_devices.json")
+        self.passphrase: str | None = passphrase
 
     def is_initialized(self) -> bool:
         return all(
             p.exists()
             for p in (self.ca_key, self.ca_cert, self.server_key, self.server_cert)
         )
+
+    def has_encrypted_keys(self) -> bool:
+        return is_pem_key_encrypted(self.server_key) or is_pem_key_encrypted(self.ca_key)
+
+    def verify_passphrase(self, passphrase: str | None) -> bool:
+        """Verify that `passphrase` can decrypt the server (and CA) private keys."""
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(
+                certfile=str(self.server_cert),
+                keyfile=str(self.server_key),
+                password=passphrase,
+            )
+            if is_pem_key_encrypted(self.ca_key):
+                ca_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ca_ctx.load_cert_chain(
+                    certfile=str(self.ca_cert),
+                    keyfile=str(self.ca_key),
+                    password=passphrase,
+                )
+            return True
+        except (ssl.SSLError, OSError, ValueError, TypeError):
+            return False
+
+    def set_passphrase(
+        self, new_passphrase: str | None, current_passphrase: str | None = None
+    ) -> None:
+        """Encrypt, re-encrypt, or decrypt ca.key and pc.key in place without changing certificates."""
+        if not self.is_initialized():
+            raise PKIError("PKI is not initialized. Run 'aegislink init' first.")
+        cur = current_passphrase if current_passphrase is not None else self.passphrase
+        for key_path in (self.ca_key, self.server_key):
+            self._reencrypt_key_file(key_path, cur, new_passphrase)
+        self.passphrase = new_passphrase or None
+
+    def _reencrypt_key_file(
+        self, key_path: Path, current_passphrase: str | None, new_passphrase: str | None
+    ) -> None:
+        encrypted_now = is_pem_key_encrypted(key_path)
+        if _find_openssl() is None and _has_cryptography():
+            from cryptography.hazmat.primitives import serialization
+
+            pw_in = current_passphrase.encode("utf-8") if (encrypted_now and current_passphrase) else None
+            try:
+                key = serialization.load_pem_private_key(key_path.read_bytes(), password=pw_in)
+            except Exception as exc:
+                raise PKIError(f"Failed to decrypt {key_path.name}: {exc}") from exc
+            enc = (
+                serialization.BestAvailableEncryption(new_passphrase.encode("utf-8"))
+                if new_passphrase
+                else serialization.NoEncryption()
+            )
+            fmt = (
+                serialization.PrivateFormat.PKCS8
+                if new_passphrase
+                else serialization.PrivateFormat.TraditionalOpenSSL
+            )
+            out_bytes = key.private_bytes(serialization.Encoding.PEM, fmt, enc)
+        else:
+            args = ["pkcs8", "-topk8", "-in", str(key_path)]
+            extra_env: dict[str, str] = {}
+            if encrypted_now:
+                if not current_passphrase:
+                    raise PKIError(f"{key_path.name} is encrypted; current passphrase is required.")
+                args.extend(["-passin", "env:AEGISLINK_PASS_IN"])
+                extra_env["AEGISLINK_PASS_IN"] = current_passphrase
+            if new_passphrase:
+                args.extend(["-v2", "aes-256-cbc", "-passout", "env:AEGISLINK_PASS_OUT"])
+                extra_env["AEGISLINK_PASS_OUT"] = new_passphrase
+            else:
+                args.append("-nocrypt")
+            out_bytes = _run_openssl(args, extra_env=extra_env or None)
+
+        tmp = key_path.with_suffix(".key.tmp")
+        tmp.write_bytes(out_bytes)
+        _chmod_private(tmp)
+        tmp.replace(key_path)
 
     def ca_fingerprint(self) -> str:
         return cert_file_fingerprint_sha256(self.ca_cert)
@@ -268,6 +363,7 @@ class PKIManager:
         pc_name: str | None = None,
         extra_hosts: list[str] | None = None,
         force: bool = False,
+        passphrase: str | None = None,
     ) -> dict[str, str]:
         """Generate a local ECDSA P-256 CA and PC server certificate."""
         if self.is_initialized() and not force:
@@ -279,9 +375,12 @@ class PKIManager:
         self.pki_dir.mkdir(parents=True, exist_ok=True)
         cn = (pc_name or socket.gethostname() or "AegisLink-PC").replace("/", "_")
         dns_names, ip_addrs = detect_local_sans(extra_hosts)
+        effective_pass = passphrase if passphrase is not None else self.passphrase
 
         if _find_openssl() is None and _has_cryptography():
             self._init_pki_cryptography(cn, dns_names, ip_addrs)
+            if effective_pass:
+                self.set_passphrase(effective_pass, current_passphrase=None)
             return {
                 "ca_fingerprint": self.ca_fingerprint(),
                 "server_fingerprint": self.server_fingerprint(),
@@ -379,6 +478,9 @@ class PKIManager:
                     str(self.server_cert),
                 ]
             )
+
+        if effective_pass:
+            self.set_passphrase(effective_pass, current_passphrase=None)
 
         return {
             "ca_fingerprint": self.ca_fingerprint(),
@@ -487,7 +589,11 @@ class PKIManager:
             raise PKIError("CSR signature verification failed.")
 
         ca_cert = x509.load_pem_x509_certificate(self.ca_cert.read_bytes())
-        ca_key = serialization.load_pem_private_key(self.ca_key.read_bytes(), password=None)
+        pw_bytes = self.passphrase.encode("utf-8") if (is_pem_key_encrypted(self.ca_key) and self.passphrase) else None
+        try:
+            ca_key = serialization.load_pem_private_key(self.ca_key.read_bytes(), password=pw_bytes)
+        except Exception as exc:
+            raise PKIError(f"Failed to decrypt CA private key: {exc}") from exc
         now = datetime.datetime.now(datetime.timezone.utc)
         cert = (
             x509.CertificateBuilder()
@@ -548,28 +654,34 @@ class PKIManager:
                 encoding="utf-8",
             )
 
-            _run_openssl(
-                [
-                    "x509",
-                    "-req",
-                    "-sha256",
-                    "-days",
-                    str(days),
-                    "-in",
-                    str(csr_file),
-                    "-CA",
-                    str(self.ca_cert),
-                    "-CAkey",
-                    str(self.ca_key),
-                    "-CAcreateserial",
-                    "-extfile",
-                    str(ext_file),
-                    "-extensions",
-                    "v3_client",
-                    "-out",
-                    str(cert_file),
-                ]
-            )
+            sign_args = [
+                "x509",
+                "-req",
+                "-sha256",
+                "-days",
+                str(days),
+                "-in",
+                str(csr_file),
+                "-CA",
+                str(self.ca_cert),
+                "-CAkey",
+                str(self.ca_key),
+                "-CAcreateserial",
+                "-extfile",
+                str(ext_file),
+                "-extensions",
+                "v3_client",
+                "-out",
+                str(cert_file),
+            ]
+            extra_env: dict[str, str] | None = None
+            if is_pem_key_encrypted(self.ca_key):
+                if not self.passphrase:
+                    raise PKIError("CA private key is encrypted; passphrase is required to sign client CSR.")
+                sign_args.extend(["-passin", "env:AEGISLINK_CA_PASS"])
+                extra_env = {"AEGISLINK_CA_PASS": self.passphrase}
+
+            _run_openssl(sign_args, extra_env=extra_env)
 
             cert_pem = cert_file.read_bytes()
             fp = cert_fingerprint_sha256(cert_pem_to_der(cert_pem))
@@ -622,7 +734,11 @@ class PKIManager:
         """Build a hardened TLS 1.3 SSLContext for the PC daemon."""
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        ctx.load_cert_chain(certfile=str(self.server_cert), keyfile=str(self.server_key))
+        pw = self.passphrase if is_pem_key_encrypted(self.server_key) else None
+        try:
+            ctx.load_cert_chain(certfile=str(self.server_cert), keyfile=str(self.server_key), password=pw)
+        except ssl.SSLError as exc:
+            raise PKIError(f"Failed to load server private key (wrong passphrase?): {exc}") from exc
         if require_client_cert:
             ctx.load_verify_locations(cafile=str(self.ca_cert))
             ctx.verify_mode = ssl.CERT_REQUIRED

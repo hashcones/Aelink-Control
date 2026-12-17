@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -15,11 +17,42 @@ from .daemon import AegisLinkServer, send_ipc_request
 from .input_backend import create_default_input_backend
 from .ngrok_tunnel import NgrokEndpoint, NgrokError, NgrokTunnelManager
 from .pairing import PairingServer
-from .pki import PKIManager
+from .pki import PKIError, PKIManager
 from .relay import ZeroKnowledgeRelay
 from .scrcpy_bridge import launch_remote_scrcpy
 
 DEFAULT_STATE_DIR = Path.home() / ".aegislink"
+
+
+def _prompt_new_passphrase() -> str | None:
+    env_pw = os.environ.get("AEGISLINK_KEY_PASSPHRASE")
+    if env_pw:
+        return env_pw
+    pw1 = getpass.getpass("New key passphrase (leave blank for none): ")
+    if not pw1:
+        return None
+    pw2 = getpass.getpass("Confirm key passphrase: ")
+    if pw1 != pw2:
+        print("Passphrases do not match.", file=sys.stderr)
+        raise SystemExit(1)
+    return pw1
+
+
+def _unlock_pki_if_needed(pki: PKIManager) -> bool:
+    if not pki.has_encrypted_keys():
+        return True
+    pw = os.environ.get("AEGISLINK_KEY_PASSPHRASE")
+    if pw is None:
+        try:
+            pw = getpass.getpass("Enter AegisLink key passphrase: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.", file=sys.stderr)
+            return False
+    if not pki.verify_passphrase(pw):
+        print("Error: Incorrect passphrase — unable to decrypt PKI private keys.", file=sys.stderr)
+        return False
+    pki.passphrase = pw
+    return True
 
 
 def _print_qr_if_available(uri: str) -> None:
@@ -36,7 +69,15 @@ def _print_qr_if_available(uri: str) -> None:
 
 def cmd_init(args: argparse.Namespace) -> int:
     pki = PKIManager(Path(args.state_dir))
-    info = pki.init_pki(pc_name=args.name, extra_hosts=args.san, force=args.force)
+    passphrase: str | None = None
+    if args.encrypt_keys:
+        passphrase = _prompt_new_passphrase()
+    info = pki.init_pki(
+        pc_name=args.name,
+        extra_hosts=args.san,
+        force=args.force,
+        passphrase=passphrase,
+    )
     cfg = PCConfig.load(pki.state_dir)
     if args.name:
         cfg.pc_name = args.name
@@ -44,6 +85,33 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"AegisLink PKI & config ready in {pki.state_dir}")
     print(f"  CA SHA-256:     {info['ca_fingerprint']}")
     print(f"  Server SHA-256: {info['server_fingerprint']}")
+    print(f"  Key Encryption: {'ON (passphrase-protected)' if pki.has_encrypted_keys() else 'OFF'}")
+    return 0
+
+
+def cmd_passwd(args: argparse.Namespace) -> int:
+    pki = PKIManager(Path(args.state_dir))
+    if not pki.is_initialized():
+        print("PKI not initialized. Run `aegislink init` first.", file=sys.stderr)
+        return 1
+    current_pw: str | None = None
+    if pki.has_encrypted_keys():
+        current_pw = os.environ.get("AEGISLINK_KEY_PASSPHRASE")
+        if current_pw is None:
+            current_pw = getpass.getpass("Current key passphrase: ")
+        if not pki.verify_passphrase(current_pw):
+            print("Error: Incorrect current passphrase.", file=sys.stderr)
+            return 1
+    new_pw = None if args.remove else _prompt_new_passphrase()
+    try:
+        pki.set_passphrase(new_pw, current_passphrase=current_pw)
+    except PKIError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if new_pw:
+        print("Private keys (ca.key, pc.key) are now encrypted with your passphrase. Existing paired phones do not need to re-pair.")
+    else:
+        print("Passphrase removed from private keys (ca.key, pc.key).")
     return 0
 
 
@@ -52,6 +120,8 @@ def cmd_pair(args: argparse.Namespace) -> int:
     if not pki.is_initialized():
         print("PKI not initialized yet — initializing automatically...")
         pki.init_pki(pc_name=args.name)
+    if not _unlock_pki_if_needed(pki):
+        return 1
     cfg = PCConfig.load(pki.state_dir)
 
     async def _run() -> int:
@@ -125,6 +195,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     pki = PKIManager(Path(args.state_dir))
     if not pki.is_initialized():
         print("PKI not initialized. Run `aegislink init` first.", file=sys.stderr)
+        return 1
+    if not _unlock_pki_if_needed(pki):
         return 1
 
     cfg = PCConfig.load(pki.state_dir)
@@ -360,7 +432,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--name", help="Friendly PC name")
     p_init.add_argument("--san", action="append", default=[], help="Extra SAN IP/hostname (e.g. Tailscale IP)")
     p_init.add_argument("--force", action="store_true", help="Regenerate PKI keys")
+    p_init.add_argument(
+        "--encrypt-keys",
+        action="store_true",
+        help="Encrypt ca.key and pc.key at rest with a passphrase (prompts or uses AEGISLINK_KEY_PASSPHRASE)",
+    )
     p_init.set_defaults(func=cmd_init)
+
+    p_passwd = sub.add_parser("passwd", help="Set, change, or remove the passphrase encrypting ca.key and pc.key")
+    p_passwd.add_argument("--remove", action="store_true", help="Remove passphrase encryption from private keys")
+    p_passwd.set_defaults(func=cmd_passwd)
 
     p_pair = sub.add_parser("pair", help="Start a one-time TLS pairing session for a new Android phone")
     p_pair.add_argument("--bind", default="0.0.0.0")
