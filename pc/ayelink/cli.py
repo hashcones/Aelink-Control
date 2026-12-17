@@ -523,7 +523,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--port", type=int, default=8445)
     p_rel.set_defaults(func=cmd_relay)
 
+    p_gui = sub.add_parser("gui", help="Launch the minimalistic Aye-Link desktop GUI")
+    p_gui.set_defaults(func=cmd_gui)
+
     return parser
+
+
+def cmd_gui(args: argparse.Namespace) -> int:
+    from .gui import launch_gui
+
+    return launch_gui(Path(args.state_dir))
 
 
 def main(argv: list[str] | None = None) -> int:
