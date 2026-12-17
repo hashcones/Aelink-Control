@@ -914,37 +914,40 @@ class AegisLinkServer:
                 await asyncio.sleep(2.0)
                 continue
             writer: asyncio.StreamWriter | None = None
+            raw_sock = None
             try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(host, port),
-                    timeout=4.0,
-                )
+                import socket as std_socket
+
+                raw_sock = await asyncio.to_thread(std_socket.create_connection, (host, port), 4.0)
+                raw_sock.setblocking(False)
                 assert self._ssl_ctx is not None
-                await writer.drain()
-                writer.transport.resume_reading()
                 loop = asyncio.get_running_loop()
-                protocol = writer._protocol  # type: ignore[attr-defined]
-                new_transport = await asyncio.wait_for(
-                    loop.start_tls(
-                        writer.transport,
-                        protocol,
-                        self._ssl_ctx,
-                        server_side=True,
+                reader = asyncio.StreamReader(limit=131072, loop=loop)
+                protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
+                transport, _ = await asyncio.wait_for(
+                    loop.connect_accepted_socket(
+                        lambda: protocol,
+                        raw_sock,
+                        ssl=self._ssl_ctx,
                     ),
                     timeout=10.0,
                 )
-                writer._transport = new_transport  # type: ignore[attr-defined]
-                protocol._replace_writer(writer)
+                raw_sock = None  # owned by transport now
+                writer = asyncio.StreamWriter(transport, protocol, reader, loop)
                 backoff = 2.0
                 LOG.info("Outbound direct mTLS connected to phone at %s:%d", host, port)
                 await self._handle_mtls_connection(reader, writer)
                 writer = None  # closed by _handle_mtls_connection
             except asyncio.CancelledError:
+                if raw_sock is not None:
+                    raw_sock.close()
                 if writer is not None:
                     writer.close()
                 raise
             except Exception as exc:
                 LOG.debug("Outbound direct connect to %s:%d retry in %.1fs (%s)", host, port, backoff, exc)
+                if raw_sock is not None:
+                    raw_sock.close()
                 if writer is not None:
                     writer.close()
                 await asyncio.sleep(backoff)
