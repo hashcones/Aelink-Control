@@ -44,7 +44,10 @@ class TestFileTransferSecurity(unittest.TestCase):
     def test_passphrase_encrypted_keys_openssl_and_cryptography(self) -> None:
         from aegislink import pki as pki_mod
 
-        for use_crypto_only in (False, True):
+        modes = [False]
+        if pki_mod._has_cryptography():
+            modes.append(True)
+        for use_crypto_only in modes:
             with tempfile.TemporaryDirectory() as tmp:
                 mgr = PKIManager(Path(tmp))
                 patcher = (
@@ -230,37 +233,56 @@ class TestScreenshareShortcutsAndFilesOverMtls(unittest.IsolatedAsyncioTestCase)
             ckey.write_bytes(ckey_pem)
             ccert.write_bytes(ccert_pem)
 
+            import socket as std_socket
+
             client_ssl = pki.create_client_ssl_context(ccert, ckey)
-            connected_ack = asyncio.Event()
             ack_payload: dict = {}
 
-            async def _fake_phone_listener(
-                reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-            ) -> None:
-                loop = asyncio.get_running_loop()
-                protocol = writer._protocol  # type: ignore[attr-defined]
-                new_transport = await loop.start_tls(
-                    writer.transport, protocol, client_ssl, server_side=False
-                )
-                writer._transport = new_transport  # type: ignore[attr-defined]
-                protocol._replace_writer(writer)
-                mux = MuxWriter(writer)
-                await mux.write_frame(Frame.ctrl_json({"type": "hello", "device_name": "PhoneListener"}))
-                ack = await read_frame(reader)
-                assert ack is not None
-                ack_payload.update(ack.json_payload())
-                await mux.write_frame(Frame.ctrl_json({"type": "key_event", "id": "ok1", "key": "meta", "modifiers": []}))
-                res = await read_frame(reader)
-                assert res is not None and res.json_payload()["ok"] is True
-                connected_ack.set()
-                mux.close()
-                try:
-                    await mux.wait_closed()
-                except OSError:
-                    pass
+            srv_sock = std_socket.socket(std_socket.AF_INET, std_socket.SOCK_STREAM)
+            srv_sock.setsockopt(std_socket.SOL_SOCKET, std_socket.SO_REUSEADDR, 1)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            srv_sock.settimeout(5.0)
+            phone_port = srv_sock.getsockname()[1]
 
-            phone_srv = await asyncio.start_server(_fake_phone_listener, host="127.0.0.1", port=0)
-            phone_port = phone_srv.sockets[0].getsockname()[1]
+            def _run_fake_phone() -> None:
+                from aegislink.protocol import HEADER_SIZE, HEADER_STRUCT
+
+                def _recv_exact(s: std_socket.socket, n: int) -> bytes:
+                    buf = bytearray()
+                    while len(buf) < n:
+                        chunk = s.recv(n - len(buf))
+                        if not chunk:
+                            raise EOFError("unexpected EOF")
+                        buf.extend(chunk)
+                    return bytes(buf)
+
+                def _read_sync_frame(s: std_socket.socket) -> Frame:
+                    hdr = _recv_exact(s, HEADER_SIZE)
+                    _, _, raw_type, flags, sid, length = HEADER_STRUCT.unpack(hdr)
+                    payload = _recv_exact(s, length) if length else b""
+                    return Frame(FrameType(raw_type), sid, payload, flags)
+
+                conn, _ = srv_sock.accept()
+                try:
+                    with client_ssl.wrap_socket(conn, server_side=False) as tls_conn:
+                        tls_conn.settimeout(5.0)
+                        tls_conn.sendall(
+                            Frame.ctrl_json({"type": "hello", "device_name": "PhoneListener"}).encode()
+                        )
+                        ack = _read_sync_frame(tls_conn)
+                        ack_payload.update(ack.json_payload())
+                        tls_conn.sendall(
+                            Frame.ctrl_json(
+                                {"type": "key_event", "id": "ok1", "key": "meta", "modifiers": []}
+                            ).encode()
+                        )
+                        res = _read_sync_frame(tls_conn)
+                        assert res.json_payload()["ok"] is True
+                finally:
+                    srv_sock.close()
+
+            phone_task = asyncio.create_task(asyncio.to_thread(_run_fake_phone))
 
             backend = DryRunInputBackend()
             cfg = PCConfig(
@@ -277,14 +299,13 @@ class TestScreenshareShortcutsAndFilesOverMtls(unittest.IsolatedAsyncioTestCase)
             )
             await server.start()
             try:
-                await asyncio.wait_for(connected_ack.wait(), timeout=5.0)
+                await asyncio.wait_for(phone_task, timeout=6.0)
                 self.assertEqual(ack_payload.get("type"), "hello_ack")
                 self.assertEqual(ack_payload.get("pc_name"), "WinPC-VPN")
                 self.assertIn(("key_event", ("meta", ())), backend.events)
             finally:
                 await server.stop()
-                phone_srv.close()
-                await phone_srv.wait_closed()
+                srv_sock.close()
 
 
 if __name__ == "__main__":
