@@ -181,6 +181,75 @@ class TestScreenshareShortcutsAndFilesOverMtls(unittest.IsolatedAsyncioTestCase)
             finally:
                 await server.stop()
 
+    async def test_pc_initiated_outbound_direct_mtls(self) -> None:
+        """Verify PC-initiated outbound connect_peers upgrades to TLS 1.3 mTLS with a listening phone."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            pki = PKIManager(state_dir)
+            pki.init_pki(pc_name="WinPC-VPN")
+            ckey_pem, ccsr_pem = pki.generate_client_key_and_csr("PhoneListener")
+            ccert_pem, _ = pki.sign_client_csr(ccsr_pem, "PhoneListener")
+            ckey = Path(tmp) / "client.key"
+            ccert = Path(tmp) / "client.crt"
+            ckey.write_bytes(ckey_pem)
+            ccert.write_bytes(ccert_pem)
+
+            client_ssl = pki.create_client_ssl_context(ccert, ckey)
+            connected_ack = asyncio.Event()
+            ack_payload: dict = {}
+
+            async def _fake_phone_listener(
+                reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
+                loop = asyncio.get_running_loop()
+                protocol = writer._protocol  # type: ignore[attr-defined]
+                new_transport = await loop.start_tls(
+                    writer.transport, protocol, client_ssl, server_side=False
+                )
+                writer._transport = new_transport  # type: ignore[attr-defined]
+                protocol._replace_writer(writer)
+                mux = MuxWriter(writer)
+                await mux.write_frame(Frame.ctrl_json({"type": "hello", "device_name": "PhoneListener"}))
+                ack = await read_frame(reader)
+                assert ack is not None
+                ack_payload.update(ack.json_payload())
+                await mux.write_frame(Frame.ctrl_json({"type": "key_event", "id": "ok1", "key": "meta", "modifiers": []}))
+                res = await read_frame(reader)
+                assert res is not None and res.json_payload()["ok"] is True
+                connected_ack.set()
+                mux.close()
+                try:
+                    await mux.wait_closed()
+                except OSError:
+                    pass
+
+            phone_srv = await asyncio.start_server(_fake_phone_listener, host="127.0.0.1", port=0)
+            phone_port = phone_srv.sockets[0].getsockname()[1]
+
+            backend = DryRunInputBackend()
+            cfg = PCConfig(
+                pc_name="WinPC-VPN",
+                connect_peers=[f"127.0.0.1:{phone_port}"],
+            )
+            server = AegisLinkServer(
+                pki=pki,
+                bind_host="127.0.0.1",
+                port=0,
+                ipc_port=0,
+                input_backend=backend,
+                config=cfg,
+            )
+            await server.start()
+            try:
+                await asyncio.wait_for(connected_ack.wait(), timeout=5.0)
+                self.assertEqual(ack_payload.get("type"), "hello_ack")
+                self.assertEqual(ack_payload.get("pc_name"), "WinPC-VPN")
+                self.assertIn(("key_event", ("meta", ())), backend.events)
+            finally:
+                await server.stop()
+                phone_srv.close()
+                await phone_srv.wait_closed()
+
 
 if __name__ == "__main__":
     unittest.main()

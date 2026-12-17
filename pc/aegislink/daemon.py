@@ -836,6 +836,7 @@ class AegisLinkServer:
         self._tls_server: asyncio.AbstractServer | None = None
         self._ipc_server: asyncio.AbstractServer | None = None
         self._relay_task: asyncio.Task[None] | None = None
+        self._outbound_tasks: list[asyncio.Task[None]] = []
         self._ipc_token = secrets.token_hex(24)
         self._ipc_meta_path = pki.state_dir / "daemon.ipc.json"
         self.bound_port: int = self.port
@@ -864,11 +865,88 @@ class AegisLinkServer:
         self.bound_ipc_port = self._ipc_server.sockets[0].getsockname()[1]
         self._write_ipc_meta()
         self._sync_relay_task()
+        self._sync_outbound_tasks()
         self.audit.log("daemon_started", port=self.bound_port, ipc_port=self.bound_ipc_port)
 
     def _on_config_updated(self) -> None:
         self.pc_name = self.config.pc_name
         self._sync_relay_task()
+        self._sync_outbound_tasks()
+
+    def _sync_outbound_tasks(self) -> None:
+        for task in self._outbound_tasks:
+            task.cancel()
+        self._outbound_tasks.clear()
+        if self._stopping:
+            return
+        for raw_peer in self.config.connect_peers:
+            parsed = self._parse_peer_addr(raw_peer)
+            if parsed is not None:
+                host, port = parsed
+                self._outbound_tasks.append(asyncio.create_task(self._outbound_connect_loop(host, port)))
+
+    @staticmethod
+    def _parse_peer_addr(raw: str) -> tuple[str, int] | None:
+        s = raw.strip()
+        if not s:
+            return None
+        if ":" in s and not s.startswith("["):
+            host_part, port_part = s.rsplit(":", 1)
+            try:
+                port = int(port_part)
+                if 1 <= port <= 65535 and host_part.strip():
+                    return host_part.strip(), port
+            except ValueError:
+                return None
+        return s, 8443
+
+    async def _outbound_connect_loop(self, host: str, port: int) -> None:
+        """Initiate outbound TCP connections to a phone's static LAN IP and upgrade to TLS 1.3 mTLS.
+
+        Works reliably through VPN split-tunneling (e.g. PIA with Kill Switch & Allow LAN OFF)
+        because the PC initiates the connection outbound rather than accepting inbound LAN SYN packets.
+        """
+        backoff = 2.0
+        while not self._stopping:
+            # Don't hammer the phone if a session is already active (from either direction)
+            if self.sessions:
+                backoff = 2.0
+                await asyncio.sleep(2.0)
+                continue
+            writer: asyncio.StreamWriter | None = None
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port),
+                    timeout=4.0,
+                )
+                assert self._ssl_ctx is not None
+                loop = asyncio.get_running_loop()
+                protocol = writer._protocol  # type: ignore[attr-defined]
+                new_transport = await asyncio.wait_for(
+                    loop.start_tls(
+                        writer.transport,
+                        protocol,
+                        self._ssl_ctx,
+                        server_side=True,
+                    ),
+                    timeout=10.0,
+                )
+                writer._transport = new_transport  # type: ignore[attr-defined]
+                protocol._replace_writer(writer)
+                backoff = 2.0
+                LOG.info("Outbound direct mTLS connected to phone at %s:%d", host, port)
+                await self._handle_mtls_connection(reader, writer)
+                writer = None  # closed by _handle_mtls_connection
+            except asyncio.CancelledError:
+                if writer is not None:
+                    writer.close()
+                raise
+            except Exception as exc:
+                LOG.debug("Outbound direct connect to %s:%d retry in %.1fs (%s)", host, port, backoff, exc)
+                if writer is not None:
+                    writer.close()
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 1.5, 5.0)
 
     def _sync_relay_task(self) -> None:
         rel = self.config.relay
@@ -947,6 +1025,13 @@ class AegisLinkServer:
 
     async def stop(self) -> None:
         self._stopping = True
+        for task in self._outbound_tasks:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._outbound_tasks.clear()
         if self._relay_task is not None:
             self._relay_task.cancel()
             try:

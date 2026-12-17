@@ -81,6 +81,7 @@ class PCConfig:
     screen_share_enabled: bool = True
     file_access_enabled: bool = False
     file_access_root: str = ""
+    connect_peers: list[str] = field(default_factory=list)
     dry_run: bool = False
     audit_logging_enabled: bool = True
     scrcpy_defaults: ScrcpyDefaults = field(default_factory=ScrcpyDefaults)
@@ -102,6 +103,7 @@ class PCConfig:
             "screen_share_enabled": self.screen_share_enabled,
             "file_access_enabled": self.file_access_enabled,
             "file_access_root": self.file_access_root,
+            "connect_peers": list(self.connect_peers),
             "dry_run": self.dry_run,
             "audit_logging_enabled": self.audit_logging_enabled,
             "scrcpy_defaults": self.scrcpy_defaults.to_dict(),
@@ -119,6 +121,7 @@ class PCConfig:
             "screen_share_enabled": self.screen_share_enabled,
             "file_access_enabled": self.file_access_enabled,
             "file_access_root": self.file_access_root,
+            "connect_peers": list(self.connect_peers),
             "dry_run": self.dry_run,
             "audit_logging_enabled": self.audit_logging_enabled,
             "scrcpy_defaults": self.scrcpy_defaults.to_dict(),
@@ -158,6 +161,17 @@ class PCConfig:
 
         if "file_access_enabled" in patch:
             self.file_access_enabled = bool(patch["file_access_enabled"])
+
+        if "connect_peers" in patch:
+            raw_peers = patch["connect_peers"]
+            if not isinstance(raw_peers, list) or len(raw_peers) > 8:
+                raise ConfigValidationError("connect_peers must be a list of up to 8 host[:port] entries")
+            cleaned: list[str] = []
+            for item in raw_peers:
+                s = str(item).strip()
+                if s and len(s) <= 260:
+                    cleaned.append(s)
+            self.connect_peers = cleaned
 
         if "dry_run" in patch:
             self.dry_run = bool(patch["dry_run"])
@@ -233,6 +247,11 @@ class PCConfig:
             screen_share_enabled=bool(raw.get("screen_share_enabled", True)),
             file_access_enabled=bool(raw.get("file_access_enabled", False)),
             file_access_root=str(raw.get("file_access_root", "")),
+            connect_peers=[
+                str(p).strip() for p in raw.get("connect_peers", []) if str(p).strip()
+            ]
+            if isinstance(raw.get("connect_peers"), list)
+            else [],
             dry_run=bool(raw.get("dry_run", False)),
             audit_logging_enabled=bool(raw.get("audit_logging_enabled", True)),
             scrcpy_defaults=ScrcpyDefaults.from_dict(raw.get("scrcpy_defaults")),

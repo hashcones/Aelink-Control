@@ -771,6 +771,7 @@ private fun AllSettingsTab(
 
     var hostText by remember(appConfig.host) { mutableStateOf(appConfig.host) }
     var portText by remember(appConfig.port) { mutableStateOf(appConfig.port.toString()) }
+    var directListenPortText by remember(appConfig.directListenPort) { mutableStateOf(appConfig.directListenPort.toString()) }
     var relayHostText by remember(appConfig.relayHost) { mutableStateOf(appConfig.relayHost) }
     var relayPortText by remember(appConfig.relayPort) { mutableStateOf(appConfig.relayPort.toString()) }
     var relayRoomText by remember(appConfig.relayRoom) { mutableStateOf(appConfig.relayRoom) }
@@ -796,6 +797,22 @@ private fun AllSettingsTab(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            SettingSwitchRow(
+                title = "Accept Direct PC Connections (VPN Split-Tunnel)",
+                subtitle = "Also listen on LAN so your PC can connect outbound (`aegislink serve --connect <phone_ip>:8443`) while keeping PIA Kill Switch & Allow LAN OFF.",
+                checked = appConfig.acceptDirectPcConnections,
+                onCheckedChange = { onConfigChange(appConfig.copy(acceptDirectPcConnections = it)) },
+            )
+            if (appConfig.acceptDirectPcConnections) {
+                OutlinedTextField(
+                    value = directListenPortText,
+                    onValueChange = { directListenPortText = it.filter(Char::isDigit).take(5) },
+                    label = { Text("Phone Direct Listen Port (default 8443)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
 
             SettingSwitchRow(
                 title = "Use Zero-Knowledge Relay Mode",
@@ -891,6 +908,7 @@ private fun AllSettingsTab(
                     val updated = appConfig.copy(
                         host = hostText.trim(),
                         port = portText.toIntOrNull() ?: 8443,
+                        directListenPort = directListenPortText.toIntOrNull() ?: 8443,
                         relayHost = relayHostText.trim(),
                         relayPort = relayPortText.toIntOrNull() ?: 8445,
                         relayRoom = relayRoomText.trim(),

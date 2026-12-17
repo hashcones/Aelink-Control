@@ -72,6 +72,9 @@ data class AppConfig(
     val requireBiometricForControl: Boolean = false,
     // File access (opt-in)
     val allowFileAccess: Boolean = false,
+    // Dual-direction direct LAN (PC -> Phone outbound for VPN split-tunnel setups)
+    val acceptDirectPcConnections: Boolean = true,
+    val directListenPort: Int = 8443,
 )
 
 /**
@@ -162,6 +165,8 @@ class SecureVault(context: Context) {
         autoStartOnBoot = prefs.getBoolean(KEY_AUTO_BOOT, false),
         requireBiometricForControl = prefs.getBoolean(KEY_BIOMETRIC_GATE, false),
         allowFileAccess = prefs.getBoolean(KEY_ALLOW_FILE_ACCESS, false),
+        acceptDirectPcConnections = prefs.getBoolean(KEY_ACCEPT_DIRECT_PC, true),
+        directListenPort = prefs.getInt(KEY_DIRECT_LISTEN_PORT, 8443).coerceIn(1024, 65535),
     )
 
     fun saveAppConfig(cfg: AppConfig) {
@@ -192,6 +197,8 @@ class SecureVault(context: Context) {
             .putBoolean(KEY_AUTO_BOOT, cfg.autoStartOnBoot)
             .putBoolean(KEY_BIOMETRIC_GATE, cfg.requireBiometricForControl)
             .putBoolean(KEY_ALLOW_FILE_ACCESS, cfg.allowFileAccess)
+            .putBoolean(KEY_ACCEPT_DIRECT_PC, cfg.acceptDirectPcConnections)
+            .putInt(KEY_DIRECT_LISTEN_PORT, cfg.directListenPort.coerceIn(1024, 65535))
             .apply()
     }
 
@@ -330,6 +337,8 @@ class SecureVault(context: Context) {
         private const val KEY_INVERT_SCROLL = "invert_scroll"
         private const val KEY_HAPTIC_FEEDBACK = "haptic_feedback"
         private const val KEY_ALLOW_FILE_ACCESS = "allow_file_access"
+        private const val KEY_ACCEPT_DIRECT_PC = "accept_direct_pc"
+        private const val KEY_DIRECT_LISTEN_PORT = "direct_listen_port"
 
         fun generateRelayRoomToken(): String {
             val bytes = ByteArray(24) // 48 hex chars (>32 min requirement)

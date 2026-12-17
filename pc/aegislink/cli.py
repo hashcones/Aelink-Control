@@ -136,7 +136,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cfg.file_access_enabled = True
     if args.files_root:
         cfg.file_access_root = args.files_root
-    if args.enable_files or args.files_root:
+    if args.connect:
+        for peer in args.connect:
+            p = str(peer).strip()
+            if p and p not in cfg.connect_peers:
+                cfg.connect_peers.append(p)
+    if args.enable_files or args.files_root or args.connect:
         cfg.save(pki.state_dir)
 
     backend = create_default_input_backend(
@@ -160,6 +165,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print(f"  CA SHA-256:  {pki.ca_fingerprint()[:16]}...")
         print(f"  IPC Control: 127.0.0.1:{server.bound_ipc_port}")
         print(f"  Relay Mode:  {'ON -> ' + cfg.relay.host if cfg.relay.enabled else 'OFF (Direct)'}")
+        if cfg.connect_peers:
+            print(f"  Outbound:    {', '.join(cfg.connect_peers)} (PC-initiated direct mTLS)")
         print(f"  Screenshare: {'ON' if cfg.screen_share_enabled else 'OFF'}")
         print(f"  File Access: {'ON (' + (cfg.file_access_root or str(Path.home())) + ')' if cfg.file_access_enabled else 'OFF'}")
         print(f"  Dry-run:     {cfg.dry_run}")
@@ -372,6 +379,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--dry-run", action="store_true", help="Log PC control inputs without sending OS events")
     p_serve.add_argument("--enable-files", action="store_true", help="Enable opt-in PC file access for paired phones")
     p_serve.add_argument("--files-root", help="Restrict PC file access to this directory (default: home folder)")
+    p_serve.add_argument(
+        "--connect",
+        action="append",
+        default=[],
+        help="Phone static LAN IP[:port] for PC-initiated outbound direct mTLS (e.g. 192.168.1.50:8443; works with VPN split-tunneling)",
+    )
     p_serve.add_argument("--ngrok", action="store_true", help="Expose the daemon through an ngrok TCP tunnel")
     p_serve.add_argument("--ngrok-pair", action="store_true", help="With --ngrok: also start a one-time pairing session over ngrok")
     p_serve.add_argument("--ngrok-remote-addr", help="Reserved ngrok TCP address to use (e.g. 1.tcp.ngrok.io:20000)")

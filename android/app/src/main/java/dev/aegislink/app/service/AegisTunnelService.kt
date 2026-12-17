@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +51,7 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -178,6 +180,9 @@ class AegisTunnelService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var tunnelJob: Job? = null
+    private var reverseListenJob: Job? = null
+    @Volatile private var reverseServerSocket: ServerSocket? = null
+    private val incomingDirectChannel = Channel<SSLSocket>(Channel.CONFLATED)
     private var currentSocket: SSLSocket? = null
     private var currentWriter: AegisMux.SynchronizedWriter? = null
 
@@ -246,14 +251,19 @@ class AegisTunnelService : Service() {
             }
             ACTION_RECONNECT -> {
                 startForeground(NOTIFICATION_ID, buildNotification("Reconnecting with new settings..."))
-                syncLocks(vault.loadAppConfig())
+                val cfg = vault.loadAppConfig()
+                syncLocks(cfg)
                 tunnelJob?.cancel()
+                stopReverseListener()
                 closeActiveConnection()
+                startReverseListener(cfg)
                 startTunnelLoop()
             }
             ACTION_START, null -> {
                 startForeground(NOTIFICATION_ID, buildNotification("Connecting via TLS 1.3 mTLS..."))
-                syncLocks(vault.loadAppConfig())
+                val cfg = vault.loadAppConfig()
+                syncLocks(cfg)
+                startReverseListener(cfg)
                 startTunnelLoop()
             }
         }
@@ -262,6 +272,7 @@ class AegisTunnelService : Service() {
 
     override fun onDestroy() {
         activeInstance = null
+        stopReverseListener()
         closeActiveConnection()
         releaseLocks()
         serviceScope.cancel()
@@ -279,15 +290,82 @@ class AegisTunnelService : Service() {
 
     private fun stopTunnelAndSelf() {
         tunnelJob?.cancel()
+        stopReverseListener()
         closeActiveConnection()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun startReverseListener(cfg: AppConfig) {
+        if (!cfg.acceptDirectPcConnections) return
+        if (reverseListenJob?.isActive == true) return
+        val listenPort = cfg.directListenPort.coerceIn(1024, 65535)
+        reverseListenJob = serviceScope.launch {
+            while (isActive) {
+                var srv: ServerSocket? = null
+                try {
+                    srv = ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress("0.0.0.0", listenPort))
+                    }
+                    reverseServerSocket = srv
+                    while (isActive) {
+                        val raw = srv.accept()
+                        val profile = vault.loadProfile()
+                        if (profile == null || currentSocket != null) {
+                            runCatching { raw.close() }
+                            continue
+                        }
+                        // Authenticate the PC with pinned CA + server SHA-256 fingerprint over TLS 1.3 mTLS
+                        serviceScope.launch {
+                            try {
+                                raw.keepAlive = true
+                                raw.soTimeout = 10_000
+                                val sslCtx = vault.createMtlsSslContext()
+                                val tls = sslCtx.socketFactory.createSocket(
+                                    raw, profile.host, profile.port, true
+                                ) as SSLSocket
+                                tls.useClientMode = true
+                                SecureVault.enforceTls13(tls)
+                                tls.startHandshake()
+                                tls.soTimeout = 0
+                                if (currentSocket != null) {
+                                    runCatching { tls.close() }
+                                } else {
+                                    incomingDirectChannel.trySend(tls)
+                                }
+                            } catch (_: Exception) {
+                                runCatching { raw.close() }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (!isActive) break
+                    delay(3_000)
+                } finally {
+                    runCatching { srv?.close() }
+                    if (reverseServerSocket === srv) reverseServerSocket = null
+                }
+            }
+        }
+    }
+
+    private fun stopReverseListener() {
+        reverseListenJob?.cancel()
+        reverseListenJob = null
+        runCatching { reverseServerSocket?.close() }
+        reverseServerSocket = null
+        while (true) {
+            val stale = incomingDirectChannel.tryReceive().getOrNull() ?: break
+            runCatching { stale.close() }
+        }
     }
 
     private fun startTunnelLoop() {
         if (tunnelJob?.isActive == true) return
         tunnelJob = serviceScope.launch {
             var backoffMs = vault.loadAppConfig().reconnectMinSec * 1000L
+            var pendingDirectSocket: SSLSocket? = null
             while (isActive) {
                 val profile = vault.loadProfile()
                 val cfg = vault.loadAppConfig()
@@ -304,10 +382,14 @@ class AegisTunnelService : Service() {
                     break
                 }
 
-                val transportLabel = if (cfg.useRelay && cfg.relayHost.isNotBlank() && cfg.relayRoom.length >= 32) {
-                    "Zero-Knowledge Relay (mTLS)"
-                } else {
-                    "Direct TLS 1.3 mTLS"
+                val acceptedSocket = pendingDirectSocket ?: incomingDirectChannel.tryReceive().getOrNull()
+                pendingDirectSocket = null
+
+                val transportLabel = when {
+                    acceptedSocket != null -> "Direct PC\u2192Phone mTLS"
+                    cfg.useRelay && cfg.relayHost.isNotBlank() && cfg.relayRoom.length >= 32 ->
+                        "Zero-Knowledge Relay (mTLS)"
+                    else -> "Direct TLS 1.3 mTLS"
                 }
 
                 _state.update {
@@ -322,14 +404,20 @@ class AegisTunnelService : Service() {
                 updateNotification("Connecting to ${profile.pcName}...")
 
                 try {
-                    runSingleSession(profile.host, profile.port, profile.pcName, cfg, transportLabel)
+                    val tlsSocket = acceptedSocket ?: openTlsSocket(profile.host, profile.port, cfg)
+                    runSingleSession(tlsSocket, profile.pcName, cfg, transportLabel)
                     backoffMs = cfg.reconnectMinSec * 1000L
                 } catch (e: Exception) {
                     val msg = e.message ?: e.javaClass.simpleName
+                    val listenNote = if (cfg.acceptDirectPcConnections) {
+                        " • Listening on :${cfg.directListenPort}"
+                    } else {
+                        ""
+                    }
                     _state.update {
                         it.copy(
                             connectionState = ConnectionState.RECONNECTING,
-                            statusDetail = "Reconnecting in ${backoffMs / 1000}s ($msg)",
+                            statusDetail = "Reconnecting in ${backoffMs / 1000}s ($msg)$listenNote",
                             lastError = msg,
                             activeScrcpyStreams = 0,
                         )
@@ -340,9 +428,14 @@ class AegisTunnelService : Service() {
                 }
 
                 if (!isActive) break
-                delay(backoffMs)
-                val maxBackoffMs = cfg.reconnectMaxSec * 1000L
-                backoffMs = (backoffMs * 2).coerceAtMost(maxBackoffMs)
+                // Wake up immediately if the PC connects outbound to our direct listener during backoff
+                pendingDirectSocket = withTimeoutOrNull(backoffMs) { incomingDirectChannel.receive() }
+                if (pendingDirectSocket != null) {
+                    backoffMs = cfg.reconnectMinSec * 1000L
+                } else {
+                    val maxBackoffMs = cfg.reconnectMaxSec * 1000L
+                    backoffMs = (backoffMs * 2).coerceAtMost(maxBackoffMs)
+                }
             }
         }
     }
@@ -378,20 +471,19 @@ class AegisTunnelService : Service() {
             val tlsSocket = sslCtx.socketFactory.createSocket() as SSLSocket
             SecureVault.enforceTls13(tlsSocket)
             tlsSocket.keepAlive = true
-            tlsSocket.connect(InetSocketAddress(host, port), 10_000)
+            val connectTimeout = if (cfg.acceptDirectPcConnections) 4_000 else 10_000
+            tlsSocket.connect(InetSocketAddress(host, port), connectTimeout)
             tlsSocket.startHandshake()
             return tlsSocket
         }
     }
 
     private suspend fun runSingleSession(
-        host: String,
-        port: Int,
+        tlsSocket: SSLSocket,
         pcName: String,
         cfg: AppConfig,
         transportLabel: String,
     ) {
-        val tlsSocket = openTlsSocket(host, port, cfg)
         currentSocket = tlsSocket
         val writer = AegisMux.SynchronizedWriter(tlsSocket.outputStream)
         currentWriter = writer
