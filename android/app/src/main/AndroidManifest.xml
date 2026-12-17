@@ -20,7 +20,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AegisLink">
+        android:theme="@style/Theme.AyeLink">
 
         <activity
             android:name=".ui.MainActivity"
@@ -30,12 +30,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Allow tapping aegislink://pair?... links directly -->
+            <!-- Allow tapping ayelink://pair?... links directly -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="aegislink" android:host="pair" />
+                <data android:scheme="ayelink" android:host="pair" />
             </intent-filter>
         </activity>
 
@@ -54,5 +54,15 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+        <provider
+            android:name=".files.AyeLinkDocumentsProvider"
+            android:authorities="dev.ayelink.app.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>

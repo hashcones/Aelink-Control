@@ -1,6 +1,6 @@
 # AegisMux v1 — Protocol & Security Specification
 
-`AegisMux v1` is the binary multiplexed framing protocol used between the **AegisLink Android App** and the **AegisLink PC Companion** over a single **TLS 1.3 + Mutual TLS (mTLS)** connection.
+`AegisMux v1` is the binary multiplexed framing protocol used between the **Aye-Link Android App** and the **Aye-Link PC Companion** over a single **TLS 1.3 + Mutual TLS (mTLS)** connection.
 
 ## 1. Transport & Identity Model
 
@@ -11,7 +11,7 @@
 - **Pairing (Bootstrap)**:
   - PC opens a short-lived TLS pairing endpoint (5-minute TTL) and displays a QR payload:
     ```
-    aegislink://pair?host=<ip_or_dns>&port=8443&pair_port=8444&ca=<ca_sha256_hex>&token=<64_hex_token>&name=<pc_name>
+    ayelink://pair?host=<ip_or_dns>&port=8443&pair_port=8444&ca=<ca_sha256_hex>&token=<64_hex_token>&name=<pc_name>
     ```
   - Phone connects to `pair_port` via TLS, verifies the server cert's SHA-256 against `ca` (TOFU certificate pinning), generates a local ECDSA keypair, and submits `{ "token", "device_name", "csr_pem" }`.
   - PC verifies `token` in constant time, invalidates the token immediately, signs the CSR with `ca.key`, records the new certificate's SHA-256 fingerprint in `trusted_devices.json`, and returns `{ "client_cert_pem", "ca_cert_pem" }`.

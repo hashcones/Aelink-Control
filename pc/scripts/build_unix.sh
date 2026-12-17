@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compiles AegisLink PC Companion into a standalone native binary on Linux or macOS.
+# Compiles Aye-Link PC Companion into a standalone native binary on Linux or macOS.
 # Uses PyInstaller if available (zero-Python standalone binary); falls back to portable zipapp.
 set -euo pipefail
 
@@ -15,11 +15,11 @@ if ! command -v pyinstaller >/dev/null 2>&1; then
     echo "Installing PyInstaller into local build venv (.venv-build)..."
     python3 -m venv .venv-build
     .venv-build/bin/pip install --upgrade pip pyinstaller qrcode cryptography mss Pillow
-    .venv-build/bin/pyinstaller --clean --noconfirm aegislink.spec
+    .venv-build/bin/pyinstaller --clean --noconfirm ayelink.spec
 else
-    pyinstaller --clean --noconfirm aegislink.spec
+    pyinstaller --clean --noconfirm ayelink.spec
 fi
 
 echo ""
-echo "Built standalone native executable: $PC_DIR/dist/aegislink"
-./dist/aegislink --help
+echo "Built standalone native executable: $PC_DIR/dist/ayelink"
+./dist/ayelink --help

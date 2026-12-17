@@ -13,5 +13,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "AegisLink"
+rootProject.name = "Aye-Link"
 include(":app")

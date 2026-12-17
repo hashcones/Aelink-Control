@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.aegislink.app"
+    namespace = "dev.ayelink.app"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.aegislink.app"
+        applicationId = "dev.ayelink.app"
         minSdk = 29 // Android 10+ (TLS 1.3 native, StrongBox/TEE, modern Foreground Services)
         targetSdk = 35
         versionCode = 1

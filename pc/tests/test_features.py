@@ -8,13 +8,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from aegislink.config import ConfigValidationError, PCConfig
-from aegislink.daemon import AegisLinkServer
-from aegislink.file_transfer import FileAccessError, list_directory, resolve_safe_path
-from aegislink.input_backend import DryRunInputBackend
-from aegislink.pki import PKIManager
-from aegislink.protocol import Frame, FrameType, MuxWriter, read_frame
-from aegislink.screen_share import SCREEN_FRAME_HEADER, CapturedFrame
+from ayelink.config import ConfigValidationError, PCConfig
+from ayelink.daemon import AyeLinkServer
+from ayelink.file_transfer import FileAccessError, list_directory, resolve_safe_path
+from ayelink.input_backend import DryRunInputBackend
+from ayelink.pki import PKIManager
+from ayelink.protocol import Frame, FrameType, MuxWriter, read_frame
+from ayelink.screen_share import SCREEN_FRAME_HEADER, CapturedFrame
 
 
 class TestFileTransferSecurity(unittest.TestCase):
@@ -42,7 +42,7 @@ class TestFileTransferSecurity(unittest.TestCase):
         self.assertFalse(cfg.screen_share_enabled)
 
     def test_passphrase_encrypted_keys_openssl_and_cryptography(self) -> None:
-        from aegislink import pki as pki_mod
+        from ayelink import pki as pki_mod
 
         modes = [False]
         if pki_mod._has_cryptography():
@@ -105,7 +105,7 @@ class TestScreenshareShortcutsAndFilesOverMtls(unittest.IsolatedAsyncioTestCase)
                 screen_share_enabled=True,
             )
             backend = DryRunInputBackend()
-            server = AegisLinkServer(
+            server = AyeLinkServer(
                 pki=pki,
                 bind_host="127.0.0.1",
                 port=0,
@@ -198,7 +198,7 @@ class TestScreenshareShortcutsAndFilesOverMtls(unittest.IsolatedAsyncioTestCase)
                 # 8. Screenshare stream with mocked capturer
                 fake_jpeg = b"\xff\xd8\xff\xe0FAKEJPEG\xff\xd9"
                 fake_frame = CapturedFrame(fake_jpeg, 640, 360, 0, 0, 1920, 1080)
-                with mock.patch("aegislink.daemon.ScreenCapturer.capture_once", return_value=fake_frame):
+                with mock.patch("ayelink.daemon.ScreenCapturer.capture_once", return_value=fake_frame):
                     await mux.write_frame(
                         Frame.stream_open(6, target="screen", extra={"fps": 10, "max_width": 640, "quality": 60})
                     )
@@ -246,7 +246,7 @@ class TestScreenshareShortcutsAndFilesOverMtls(unittest.IsolatedAsyncioTestCase)
             phone_port = srv_sock.getsockname()[1]
 
             def _run_fake_phone() -> None:
-                from aegislink.protocol import HEADER_SIZE, HEADER_STRUCT
+                from ayelink.protocol import HEADER_SIZE, HEADER_STRUCT
 
                 def _recv_exact(s: std_socket.socket, n: int) -> bytes:
                     buf = bytearray()
@@ -289,7 +289,7 @@ class TestScreenshareShortcutsAndFilesOverMtls(unittest.IsolatedAsyncioTestCase)
                 pc_name="WinPC-VPN",
                 connect_peers=[f"127.0.0.1:{phone_port}"],
             )
-            server = AegisLinkServer(
+            server = AyeLinkServer(
                 pki=pki,
                 bind_host="127.0.0.1",
                 port=0,

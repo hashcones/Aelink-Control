@@ -1,4 +1,4 @@
-name: Build AegisLink
+name: Build Aye-Link
 
 on:
   push:
@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Run AegisLink PC security and tunnel tests
+      - name: Run Aye-Link PC security and tunnel tests
         run: python3 -m unittest discover -s pc/tests -v
 
   build-android:
@@ -44,7 +44,7 @@ jobs:
       - name: Upload Android release APK
         uses: actions/upload-artifact@v4
         with:
-          name: aegislink-android-release
+          name: ayelink-android-release
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
@@ -55,14 +55,14 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact_name: aegislink-windows-x64
-            built_file: pc/dist/aegislink/aegislink.exe
+            artifact_name: ayelink-windows-x64
+            built_file: pc/dist/ayelink/ayelink.exe
           - os: ubuntu-latest
-            artifact_name: aegislink-linux-x64
-            built_file: pc/dist/aegislink/aegislink
+            artifact_name: ayelink-linux-x64
+            built_file: pc/dist/ayelink/ayelink
           - os: macos-latest
-            artifact_name: aegislink-macos-arm64
-            built_file: pc/dist/aegislink/aegislink
+            artifact_name: ayelink-macos-arm64
+            built_file: pc/dist/ayelink/ayelink
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -79,7 +79,7 @@ jobs:
 
       - name: Compile standalone executable
         working-directory: pc
-        run: pyinstaller --clean --noconfirm aegislink.spec
+        run: pyinstaller --clean --noconfirm ayelink.spec
 
       - name: Smoke-test compiled executable
         shell: bash
@@ -90,12 +90,12 @@ jobs:
         run: |
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             cd pc/dist
-            7z a -tzip "../../${{ matrix.artifact_name }}.zip" aegislink
+            7z a -tzip "../../${{ matrix.artifact_name }}.zip" ayelink
           elif [[ "${{ runner.os }}" == "macOS" ]]; then
             ditto -c -k --sequesterRsrc --keepParent \
-              pc/dist/aegislink "${{ matrix.artifact_name }}.zip"
+              pc/dist/ayelink "${{ matrix.artifact_name }}.zip"
           else
-            tar -C pc/dist -czf "${{ matrix.artifact_name }}.tar.gz" aegislink
+            tar -C pc/dist -czf "${{ matrix.artifact_name }}.tar.gz" ayelink
           fi
 
       - name: Upload PC executable artifact

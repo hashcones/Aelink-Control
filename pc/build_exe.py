@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build single-file portable executables (pc/dist/aegislink & pc/dist/aegislink.pyz) using stdlib zipapp."""
+"""Build single-file portable executables (pc/dist/ayelink & pc/dist/ayelink.pyz) using stdlib zipapp."""
 
 from __future__ import annotations
 
@@ -11,25 +11,25 @@ import zipapp
 from pathlib import Path
 
 PC_DIR = Path(__file__).resolve().parent
-PKG_SRC = PC_DIR / "aegislink"
+PKG_SRC = PC_DIR / "ayelink"
 DIST_DIR = PC_DIR / "dist"
 
 
 def build_zipapp() -> tuple[Path, Path]:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    unix_bin = DIST_DIR / "aegislink"
-    pyz_bin = DIST_DIR / "aegislink.pyz"
+    unix_bin = DIST_DIR / "ayelink"
+    pyz_bin = DIST_DIR / "ayelink.pyz"
 
     with tempfile.TemporaryDirectory() as tmpdir:
         stage = Path(tmpdir) / "app"
         stage.mkdir()
         shutil.copytree(
             PKG_SRC,
-            stage / "aegislink",
+            stage / "ayelink",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
         )
         (stage / "__main__.py").write_text(
-            "from aegislink.cli import main\n"
+            "from ayelink.cli import main\n"
             "if __name__ == '__main__':\n"
             "    raise SystemExit(main())\n",
             encoding="utf-8",
@@ -42,7 +42,7 @@ def build_zipapp() -> tuple[Path, Path]:
             interpreter="/usr/bin/env python3",
             compressed=True,
         )
-        # 2. Extensionless Unix executable (./aegislink)
+        # 2. Extensionless Unix executable (./ayelink)
         shutil.copy2(pyz_bin, unix_bin)
 
     for path in (unix_bin, pyz_bin):
