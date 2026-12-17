@@ -13,7 +13,8 @@ MAGIC_BYTE = 0xAE
 VERSION_BYTE = 0x01
 HEADER_STRUCT = struct.Struct("!BBBBII")
 HEADER_SIZE = HEADER_STRUCT.size  # 12 bytes
-MAX_PAYLOAD_SIZE = 65536  # 64 KiB hard cap per frame
+MAX_PAYLOAD_SIZE = 1048576  # 1 MiB hard cap per frame
+STREAM_CHUNK_SIZE = 65536  # 64 KiB chunk size for multiplexed stream data
 
 
 class ProtocolError(Exception):
@@ -163,12 +164,12 @@ class MuxWriter:
             await self._writer.drain()
 
     async def write_stream_bytes(self, stream_id: int, data: bytes) -> None:
-        """Chunk large byte buffers into MAX_PAYLOAD_SIZE STREAM_DATA frames."""
+        """Chunk large byte buffers into STREAM_CHUNK_SIZE STREAM_DATA frames."""
         view = memoryview(data)
         offset = 0
         total = len(view)
         while offset < total:
-            chunk = bytes(view[offset : offset + MAX_PAYLOAD_SIZE])
+            chunk = bytes(view[offset : offset + STREAM_CHUNK_SIZE])
             await self.write_frame(Frame.stream_data(stream_id, chunk))
             offset += len(chunk)
 

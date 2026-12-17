@@ -4,12 +4,20 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,21 +25,20 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.UploadFile
@@ -46,6 +53,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,6 +61,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +72,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -81,6 +91,7 @@ import dev.aegislink.app.service.AegisTunnelService
 import dev.aegislink.app.service.ConnectionState
 import dev.aegislink.app.service.ScreenShareState
 import dev.aegislink.app.service.TunnelUiState
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
@@ -92,16 +103,32 @@ fun PcScreenShareTab(
 ) {
     val connected = state.connectionState == ConnectionState.CONNECTED
     val screenState by AegisTunnelService.screenState.collectAsState()
-    var selectedFps by remember { mutableIntStateOf(12) }
-    var selectedQuality by remember { mutableIntStateOf(65) }
+    var selectedFps by remember { mutableIntStateOf(30) }
+    var selectedMaxWidth by remember { mutableIntStateOf(0) } // 0 = Native resolution
+    var selectedQuality by remember { mutableIntStateOf(75) }
     var selectedMonitor by remember { mutableIntStateOf(0) }
     var directTouchMode by remember { mutableStateOf(true) }
     var fullscreen by remember { mutableStateOf(false) }
-    var quickText by remember { mutableStateOf("") }
+
+    fun launchStream() {
+        fullscreen = true
+        AegisTunnelService.startScreenShare(
+            fps = selectedFps,
+            maxWidth = selectedMaxWidth,
+            quality = selectedQuality,
+            monitor = selectedMonitor,
+        )
+    }
+
+    // Automatically enter fullscreen as soon as stream is active or connecting
+    LaunchedEffect(screenState.isActive, screenState.isConnecting) {
+        if (screenState.isActive || screenState.isConnecting) {
+            fullscreen = true
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
-            // Stop stream when leaving the screen tab to save bandwidth & battery
             if (AegisTunnelService.screenState.value.isActive) {
                 AegisTunnelService.stopScreenShare()
             }
@@ -109,225 +136,349 @@ fun PcScreenShareTab(
     }
 
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("PC Screen Share", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        text = when {
-                            !connected -> "Connect to your PC first"
-                            screenState.isActive -> "${screenState.width}x${screenState.height} • Monitor ${screenState.monitorIndex + 1}/${screenState.monitorCount}"
-                            screenState.isConnecting -> "Starting stream..."
-                            else -> "View & control your PC screen over mTLS"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (screenState.isActive) {
-                        IconButton(onClick = { fullscreen = true }) {
-                            Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen")
-                        }
-                    }
-                    Button(
-                        enabled = connected && !screenState.isConnecting,
-                        onClick = {
-                            if (screenState.isActive) {
-                                AegisTunnelService.stopScreenShare()
-                            } else {
-                                AegisTunnelService.startScreenShare(
-                                    fps = selectedFps,
-                                    maxWidth = 1280,
-                                    quality = selectedQuality,
-                                    monitor = selectedMonitor,
-                                )
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (screenState.isActive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                        ),
-                    ) {
-                        Text(if (screenState.isActive) "Stop" else "Start")
-                    }
-                }
-            }
-
-            // Live PC video viewport
-            ScreenViewport(
-                screenState = screenState,
-                connected = connected,
-                directTouchMode = directTouchMode,
-                appConfig = appConfig,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(
-                        if (screenState.width > 0 && screenState.height > 0) {
-                            (screenState.width.toFloat() / screenState.height.toFloat()).coerceIn(0.6f, 2.4f)
-                        } else {
-                            16f / 9f
-                        }
-                    )
-                    .clip(RoundedCornerShape(12.dp))
-                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("PC Screen Share", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = if (connected) {
+                    "Launches straight into clean fullscreen with pinch-to-zoom. Swipe left from the right edge for config & Windows shortcuts."
+                } else {
+                    "Connect to your PC first to start screensharing."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
             )
 
             screenState.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
 
-            // Touch interaction mode + quick controls
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            Button(
+                enabled = connected && !screenState.isConnecting,
+                onClick = { launchStream() },
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                FilterChip(
-                    selected = directTouchMode,
-                    onClick = { directTouchMode = true },
-                    label = { Text("Direct Tap") },
-                )
-                FilterChip(
-                    selected = !directTouchMode,
-                    onClick = { directTouchMode = false },
-                    label = { Text("Trackpad") },
-                )
-                if (screenState.monitorCount > 1) {
-                    FilterChip(
-                        selected = false,
-                        onClick = {
-                            selectedMonitor = (selectedMonitor + 1) % screenState.monitorCount
-                            if (screenState.isActive) {
-                                AegisTunnelService.startScreenShare(selectedFps, 1280, selectedQuality, selectedMonitor)
-                            }
-                        },
-                        leadingIcon = { Icon(Icons.Default.Monitor, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        label = { Text("Display ${selectedMonitor + 1}/${screenState.monitorCount}") },
-                    )
-                }
-            }
-
-            // FPS & Quality chips
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("FPS:", style = MaterialTheme.typography.labelMedium)
-                listOf(8, 12, 20).forEach { fps ->
-                    FilterChip(
-                        selected = selectedFps == fps,
-                        onClick = {
-                            selectedFps = fps
-                            if (screenState.isActive) {
-                                AegisTunnelService.startScreenShare(fps, 1280, selectedQuality, selectedMonitor)
-                            }
-                        },
-                        label = { Text("$fps") },
-                    )
-                }
-                Spacer(Modifier.width(4.dp))
-                Text("Q:", style = MaterialTheme.typography.labelMedium)
-                listOf(50, 65, 85).forEach { q ->
-                    FilterChip(
-                        selected = selectedQuality == q,
-                        onClick = {
-                            selectedQuality = q
-                            if (screenState.isActive) {
-                                AegisTunnelService.startScreenShare(selectedFps, 1280, q, selectedMonitor)
-                            }
-                        },
-                        label = { Text("$q") },
-                    )
-                }
-            }
-
-            Text(
-                text = "Tap = Left Click • Double-tap = Double Click • Long-press = Right Click • Swipe left from right edge for Windows shortcuts.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
-            )
-
-            // Quick keyboard input while viewing screen
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = quickText,
-                    onValueChange = { quickText = it },
-                    label = { Text("Type to PC") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
-                Button(
-                    enabled = connected && quickText.isNotEmpty(),
-                    onClick = {
-                        AegisTunnelService.sendTextInput(quickText)
-                        quickText = ""
-                    },
-                ) { Text("Send") }
+                Text(if (screenState.isActive) "Resume Fullscreen" else "Start Fullscreen Screen Share")
             }
         }
     }
 
-    // Fullscreen modal viewer (with gesture-invoked Windows shortcuts tray!)
     if (fullscreen) {
-        Dialog(
-            onDismissRequest = { fullscreen = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black),
-            ) {
-                ScreenViewport(
-                    screenState = screenState,
-                    connected = connected,
-                    directTouchMode = directTouchMode,
-                    appConfig = appConfig,
-                    modifier = Modifier.fillMaxSize(),
-                )
+        FullscreenScreenShareDialog(
+            screenState = screenState,
+            connected = connected,
+            appConfig = appConfig,
+            selectedFps = selectedFps,
+            selectedMaxWidth = selectedMaxWidth,
+            selectedQuality = selectedQuality,
+            selectedMonitor = selectedMonitor,
+            directTouchMode = directTouchMode,
+            onFpsChange = { fps ->
+                selectedFps = fps
+                AegisTunnelService.startScreenShare(fps, selectedMaxWidth, selectedQuality, selectedMonitor)
+            },
+            onMaxWidthChange = { mw ->
+                selectedMaxWidth = mw
+                AegisTunnelService.startScreenShare(selectedFps, mw, selectedQuality, selectedMonitor)
+            },
+            onQualityChange = { q ->
+                selectedQuality = q
+                AegisTunnelService.startScreenShare(selectedFps, selectedMaxWidth, q, selectedMonitor)
+            },
+            onMonitorCycle = {
+                selectedMonitor = (selectedMonitor + 1) % screenState.monitorCount.coerceAtLeast(1)
+                AegisTunnelService.startScreenShare(selectedFps, selectedMaxWidth, selectedQuality, selectedMonitor)
+            },
+            onTouchModeChange = { directTouchMode = it },
+            onExitAndStop = {
+                fullscreen = false
+                AegisTunnelService.stopScreenShare()
+            },
+        )
+    }
+}
 
-                // Top-left compact control pill
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.6f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    IconButton(onClick = { fullscreen = false }) {
-                        Icon(Icons.Default.CloseFullscreen, contentDescription = "Exit fullscreen", tint = Color.White)
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FullscreenScreenShareDialog(
+    screenState: ScreenShareState,
+    connected: Boolean,
+    appConfig: AppConfig,
+    selectedFps: Int,
+    selectedMaxWidth: Int,
+    selectedQuality: Int,
+    selectedMonitor: Int,
+    directTouchMode: Boolean,
+    onFpsChange: (Int) -> Unit,
+    onMaxWidthChange: (Int) -> Unit,
+    onQualityChange: (Int) -> Unit,
+    onMonitorCycle: () -> Unit,
+    onTouchModeChange: (Boolean) -> Unit,
+    onExitAndStop: () -> Unit,
+) {
+    var scale by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var trayVisible by remember { mutableStateOf(false) }
+    var trayTab by remember { mutableIntStateOf(0) } // 0 = Config, 1 = Windows Shortcuts
+    var trayTick by remember { mutableIntStateOf(0) }
+    var quickText by remember { mutableStateOf("") }
+
+    LaunchedEffect(trayVisible, trayTick) {
+        if (trayVisible) {
+            delay(8_000L)
+            trayVisible = false
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onExitAndStop,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+        ) {
+            // Pure, clean PC video canvas with pinch-to-zoom & pan (zero persistent overlays)
+            ScreenViewport(
+                screenState = screenState,
+                connected = connected,
+                directTouchMode = directTouchMode,
+                appConfig = appConfig,
+                scale = scale,
+                panOffset = panOffset,
+                onTransform = { zoomChange, panChange ->
+                    val newScale = (scale * zoomChange).coerceIn(1f, 5f)
+                    scale = newScale
+                    panOffset = if (newScale <= 1.01f) {
+                        Offset.Zero
+                    } else {
+                        panOffset + panChange
                     }
-                    Text(
-                        text = if (directTouchMode) "Tap" else "Pad",
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier
-                            .clickable { directTouchMode = !directTouchMode }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                    )
-                    if (screenState.monitorCount > 1) {
-                        Text(
-                            text = "M${selectedMonitor + 1}",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier
-                                .clickable {
-                                    selectedMonitor = (selectedMonitor + 1) % screenState.monitorCount
-                                    AegisTunnelService.startScreenShare(selectedFps, 1280, selectedQuality, selectedMonitor)
-                                }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            // Scrim to dismiss sidetray when tapping outside
+            if (trayVisible) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.25f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { trayVisible = false }
+                )
+            }
+
+            // Invisible right-edge swipe zone (pull left to open sidetray; zero visual clutter)
+            if (!trayVisible) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(24.dp)
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            var totalDrag = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = { totalDrag = 0f },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    totalDrag += dragAmount
+                                    if (totalDrag < -28f) {
+                                        trayVisible = true
+                                        trayTick++
+                                    }
+                                },
+                            )
+                        }
+                )
+            }
+
+            // Pull-out Sidetray: Screenshare Config + Windows Shortcuts context menu
+            AnimatedVisibility(
+                visible = trayVisible,
+                enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
+                exit = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 8.dp, top = 20.dp, bottom = 20.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    shadowElevation = 12.dp,
+                    modifier = Modifier
+                        .width(268.dp)
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                            RoundedCornerShape(18.dp),
                         )
+                        .pointerInput(Unit) {
+                            var dragSum = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = { dragSum = 0f },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    dragSum += dragAmount
+                                    if (dragSum > 48f) {
+                                        trayVisible = false
+                                    }
+                                },
+                            )
+                        },
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .padding(12.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        // Top switcher: Config vs Windows Shortcuts
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = trayTab == 0,
+                                onClick = { trayTab = 0; trayTick++ },
+                                label = { Text("Screen") },
+                                modifier = Modifier.weight(1f),
+                            )
+                            FilterChip(
+                                selected = trayTab == 1,
+                                onClick = { trayTab = 1; trayTick++ },
+                                label = { Text("Shortcuts") },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        if (trayTab == 0) {
+                            Text(
+                                text = if (screenState.width > 0) {
+                                    "${screenState.width}x${screenState.height} • M${selectedMonitor + 1}/${screenState.monitorCount}"
+                                } else {
+                                    "Connecting..."
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+
+                            // FPS
+                            Text("FPS", style = MaterialTheme.typography.labelSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(15, 30, 60).forEach { fps ->
+                                    FilterChip(
+                                        selected = selectedFps == fps,
+                                        onClick = { trayTick++; onFpsChange(fps) },
+                                        label = { Text("$fps") },
+                                    )
+                                }
+                            }
+
+                            // Resolution / Max Width
+                            Text("Resolution", style = MaterialTheme.typography.labelSmall)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                listOf(
+                                    0 to "Native",
+                                    2560 to "1440p",
+                                    1920 to "1080p",
+                                    1280 to "720p",
+                                ).forEach { (mw, label) ->
+                                    FilterChip(
+                                        selected = selectedMaxWidth == mw,
+                                        onClick = { trayTick++; onMaxWidthChange(mw) },
+                                        label = { Text(label) },
+                                    )
+                                }
+                            }
+
+                            // Quality
+                            Text("JPEG Quality", style = MaterialTheme.typography.labelSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(50, 70, 85, 95).forEach { q ->
+                                    FilterChip(
+                                        selected = selectedQuality == q,
+                                        onClick = { trayTick++; onQualityChange(q) },
+                                        label = { Text("$q") },
+                                    )
+                                }
+                            }
+
+                            // Touch mode & Display & Zoom reset
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                FilterChip(
+                                    selected = directTouchMode,
+                                    onClick = { trayTick++; onTouchModeChange(true) },
+                                    label = { Text("Direct Tap") },
+                                )
+                                FilterChip(
+                                    selected = !directTouchMode,
+                                    onClick = { trayTick++; onTouchModeChange(false) },
+                                    label = { Text("Trackpad") },
+                                )
+                                if (screenState.monitorCount > 1) {
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = { trayTick++; onMonitorCycle() },
+                                        leadingIcon = { Icon(Icons.Default.Monitor, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                        label = { Text("Display ${selectedMonitor + 1}") },
+                                    )
+                                }
+                                if (scale > 1.05f) {
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            trayTick++
+                                            scale = 1f
+                                            panOffset = Offset.Zero
+                                        },
+                                        label = { Text("Reset Zoom (${"%.1f".format(scale)}x)") },
+                                    )
+                                }
+                            }
+
+                            // Quick Type
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = quickText,
+                                    onValueChange = { quickText = it; trayTick++ },
+                                    label = { Text("Type") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(
+                                    enabled = connected && quickText.isNotEmpty(),
+                                    onClick = {
+                                        trayTick++
+                                        AegisTunnelService.sendTextInput(quickText)
+                                        quickText = ""
+                                    },
+                                ) { Text("Send") }
+                            }
+
+                            Button(
+                                onClick = onExitAndStop,
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Stop & Exit Fullscreen") }
+                        } else {
+                            WindowsShortcutsGrid(
+                                enabled = connected,
+                                hapticEnabled = appConfig.hapticFeedback,
+                                onShortcutTriggered = { trayTick++ },
+                            )
+                        }
                     }
                 }
-
-                // Gesture-invoked Windows shortcuts tray available inside fullscreen too!
-                WindowsShortcutsOverlay(
-                    enabled = connected,
-                    hapticEnabled = appConfig.hapticFeedback,
-                )
             }
         }
     }
@@ -339,6 +490,9 @@ private fun ScreenViewport(
     connected: Boolean,
     directTouchMode: Boolean,
     appConfig: AppConfig,
+    scale: Float,
+    panOffset: Offset,
+    onTransform: (zoomChange: Float, panChange: Offset) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -349,27 +503,39 @@ private fun ScreenViewport(
         val cw = containerSize.width.toFloat()
         val ch = containerSize.height.toFloat()
         if (cw <= 0f || ch <= 0f) return null
+        // Invert center-anchored graphicsLayer scale + translation
+        val cx = cw / 2f
+        val cy = ch / 2f
+        val unscaledX = (offset.x - cx - panOffset.x) / scale + cx
+        val unscaledY = (offset.y - cy - panOffset.y) / scale + cy
+
         val bw = (bmp?.width ?: screenState.width).toFloat()
         val bh = (bmp?.height ?: screenState.height).toFloat()
         if (bw <= 0f || bh <= 0f) {
-            return Pair((offset.x / cw).coerceIn(0f, 1f), (offset.y / ch).coerceIn(0f, 1f))
+            return Pair((unscaledX / cw).coerceIn(0f, 1f), (unscaledY / ch).coerceIn(0f, 1f))
         }
-        // Account for ContentScale.Fit letterboxing
-        val scale = minOf(cw / bw, ch / bh)
-        val drawW = bw * scale
-        val drawH = bh * scale
+        val fitScale = minOf(cw / bw, ch / bh)
+        val drawW = bw * fitScale
+        val drawH = bh * fitScale
         val left = (cw - drawW) / 2f
         val top = (ch - drawH) / 2f
-        val xn = ((offset.x - left) / drawW).coerceIn(0f, 1f)
-        val yn = ((offset.y - top) / drawH).coerceIn(0f, 1f)
+        val xn = ((unscaledX - left) / drawW).coerceIn(0f, 1f)
+        val yn = ((unscaledY - top) / drawH).coerceIn(0f, 1f)
         return Pair(xn, yn)
     }
 
     Box(
         modifier = modifier
-            .background(Color(0xFF0A0F1A))
+            .background(Color.Black)
             .onSizeChanged { containerSize = it }
-            .pointerInput(connected, directTouchMode, bmp?.width, bmp?.height) {
+            .pointerInput(Unit) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    if (zoom != 1f || scale > 1.01f) {
+                        onTransform(zoom, pan)
+                    }
+                }
+            }
+            .pointerInput(connected, directTouchMode, bmp?.width, bmp?.height, scale, panOffset) {
                 if (!connected) return@pointerInput
                 detectTapGestures(
                     onTap = { pos ->
@@ -404,8 +570,8 @@ private fun ScreenViewport(
                     },
                 )
             }
-            .pointerInput(connected, directTouchMode, appConfig.touchpadSensitivity) {
-                if (!connected || directTouchMode) return@pointerInput
+            .pointerInput(connected, directTouchMode, appConfig.touchpadSensitivity, scale) {
+                if (!connected || directTouchMode || scale > 1.05f) return@pointerInput
                 detectDragGestures { change, dragAmount ->
                     change.consume()
                     val dx = (dragAmount.x * appConfig.touchpadSensitivity).roundToInt()
@@ -422,11 +588,18 @@ private fun ScreenViewport(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = "PC Screen",
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = panOffset.x,
+                        translationY = panOffset.y,
+                    ),
             )
         } else {
             Text(
-                text = if (screenState.isConnecting) "Connecting to PC display..." else "Tap Start to stream PC screen",
+                text = if (screenState.isConnecting) "Connecting to PC display..." else "Waiting for PC display...",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color.White.copy(alpha = 0.65f),
             )

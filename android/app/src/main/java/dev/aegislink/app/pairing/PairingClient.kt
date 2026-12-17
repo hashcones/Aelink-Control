@@ -51,6 +51,7 @@ object PairingClient {
         vault: SecureVault,
         rawUri: String,
         deviceName: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+        passphrase: String = "",
     ): PairedProfile = withContext(Dispatchers.IO) {
         val payload = parseUri(rawUri)
         val (keyPair, csrPem) = vault.generateKeyPairAndCsr(deviceName)
@@ -67,6 +68,9 @@ object PairingClient {
                 .put("token", payload.token)
                 .put("device_name", deviceName)
                 .put("csr_pem", csrPem)
+            if (passphrase.isNotEmpty()) {
+                req.put("passphrase", passphrase)
+            }
             tls.outputStream.write((req.toString() + "\n").toByteArray(Charsets.UTF_8))
             tls.outputStream.flush()
 

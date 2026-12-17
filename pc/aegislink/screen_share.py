@@ -54,24 +54,30 @@ def list_monitors() -> list[dict[str, Any]]:
 
 
 class ScreenCapturer:
-    """Thread-safe screen capturer using mss + Pillow (with ImageGrab fallback)."""
+    """Fast, thread-safe screen capturer using mss + Pillow (with ImageGrab fallback)."""
 
-    def __init__(self, monitor: int = 0, max_width: int = 1280, quality: int = 65) -> None:
+    def __init__(self, monitor: int = 0, max_width: int = 0, quality: int = 75) -> None:
         self.monitor = max(0, int(monitor))
-        self.max_width = max(320, min(1920, int(max_width)))
+        mw = int(max_width)
+        # 0 means native resolution (no downscaling); otherwise 320..3840
+        self.max_width = 0 if mw <= 0 else max(320, min(3840, mw))
         self.quality = max(20, min(95, int(quality)))
         self._last_bounds: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._sct_local = None
 
     @property
     def last_bounds(self) -> tuple[int, int, int, int]:
         """Return (left, top, width, height) of the most recently captured monitor."""
         return self._last_bounds
 
+    def close(self) -> None:
+        pass
+
     def capture_once(self) -> CapturedFrame:
         img, bounds = self._grab_pil_image()
         self._last_bounds = bounds
         w, h = img.size
-        if w > self.max_width:
+        if self.max_width > 0 and w > self.max_width:
             scale = self.max_width / float(w)
             new_w = self.max_width
             new_h = max(1, int(round(h * scale)))
@@ -79,7 +85,7 @@ class ScreenCapturer:
             w, h = new_w, new_h
 
         buf = io.BytesIO()
-        img.convert("RGB").save(buf, format="JPEG", quality=self.quality, optimize=False)
+        img.save(buf, format="JPEG", quality=self.quality, subsampling=1, optimize=False)
         return CapturedFrame(
             jpeg_bytes=buf.getvalue(),
             width=w,
@@ -99,20 +105,26 @@ class ScreenCapturer:
             ) from exc
 
         # Fast path: mss (DXGI/GDI on Windows, X11 on Linux, CoreGraphics on macOS)
+        # Reuse a per-thread mss() instance so we don't reinitialize display handles every frame.
         try:
+            import threading
             import mss  # type: ignore
 
-            with mss.mss() as sct:
-                physical = sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors
-                mon = physical[self.monitor] if self.monitor < len(physical) else physical[0]
-                shot = sct.grab(mon)
-                img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-                bounds = (int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"]))
-                return img, bounds
+            if self._sct_local is None:
+                self._sct_local = threading.local()
+            sct = getattr(self._sct_local, "sct", None)
+            if sct is None:
+                sct = mss.mss()
+                self._sct_local.sct = sct
+            physical = sct.monitors[1:] if len(sct.monitors) > 1 else sct.monitors
+            mon = physical[self.monitor] if self.monitor < len(physical) else physical[0]
+            shot = sct.grab(mon)
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+            bounds = (int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"]))
+            return img, bounds
         except ImportError:
             pass
         except Exception as exc:
-            # Fall through to ImageGrab if mss fails on this display backend
             mss_err = exc
         else:
             mss_err = None
@@ -121,7 +133,7 @@ class ScreenCapturer:
         try:
             from PIL import ImageGrab  # type: ignore
 
-            img = ImageGrab.grab()
+            img = ImageGrab.grab().convert("RGB")
             w, h = img.size
             return img, (0, 0, w, h)
         except Exception as exc:

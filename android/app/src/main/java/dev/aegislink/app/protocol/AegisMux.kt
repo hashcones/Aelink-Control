@@ -16,7 +16,8 @@ object AegisMux {
     const val MAGIC_BYTE: Byte = 0xAE.toByte()
     const val VERSION_BYTE: Byte = 0x01
     const val HEADER_SIZE: Int = 12
-    const val MAX_PAYLOAD_SIZE: Int = 65536
+    const val MAX_PAYLOAD_SIZE: Int = 1048576
+    const val STREAM_CHUNK_SIZE: Int = 65536
 
     enum class FrameType(val code: Byte) {
         CTRL_JSON(0x01),
@@ -137,7 +138,7 @@ object AegisMux {
         fun writeStreamChunks(streamId: Int, data: ByteArray, length: Int) {
             var offset = 0
             while (offset < length) {
-                val chunkLen = minOf(MAX_PAYLOAD_SIZE, length - offset)
+                val chunkLen = minOf(STREAM_CHUNK_SIZE, length - offset)
                 val chunk = data.copyOfRange(offset, offset + chunkLen)
                 writeFrame(Frame.streamData(streamId, chunk))
                 offset += chunkLen

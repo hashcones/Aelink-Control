@@ -70,7 +70,10 @@ dependencies {
     // FragmentActivity / Activity Result API compatibility required by release lint.
     implementation("androidx.fragment:fragment-ktx:1.8.5")
 
-   // Annotation types referenced by the Tink dependency during R8 shrinking.
+    // Annotation types referenced by the Tink dependency during R8 shrinking.
     implementation("com.google.errorprone:error_prone_annotations:2.36.0")
     implementation("com.google.code.findbugs:jsr305:3.0.2")
+
+    // Native QR code scanner for one-tap pairing
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 }

@@ -422,9 +422,10 @@ class PhoneSession:
                 )
                 return
             await self._stop_screen_share()
-            fps = max(1, min(30, int(req.get("fps", 12))))
-            max_width = max(320, min(1920, int(req.get("max_width", 1280))))
-            quality = max(20, min(95, int(req.get("quality", 65))))
+            fps = max(1, min(60, int(req.get("fps", 30))))
+            req_w = int(req.get("max_width", 0))
+            max_width = 0 if req_w <= 0 else max(320, min(3840, req_w))
+            quality = max(20, min(95, int(req.get("quality", 75))))
             monitor = max(0, int(req.get("monitor", 0)))
             self._screen_stream_id = sid
             self._screen_task = asyncio.create_task(

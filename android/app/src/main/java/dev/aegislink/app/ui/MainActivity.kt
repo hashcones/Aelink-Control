@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
@@ -81,9 +82,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.aegislink.app.adb.AdbPortDiscoverer
 import dev.aegislink.app.crypto.AppConfig
 import dev.aegislink.app.crypto.SecureVault
@@ -1110,18 +1115,47 @@ private fun PairingSecurityTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var uriInput by remember { mutableStateOf(initialUri ?: "") }
+    var passphraseInput by remember { mutableStateOf("") }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var pairingBusy by remember { mutableStateOf(false) }
     var profile by remember { mutableStateOf(vault.loadProfile()) }
+
+    fun startQrScan() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .enableAutoZoom()
+            .build()
+        val scanner = GmsBarcodeScanning.getClient(context, options)
+        scanner.startScan()
+            .addOnSuccessListener { barcode ->
+                val raw = barcode.rawValue?.trim()
+                if (!raw.isNullOrBlank()) {
+                    uriInput = raw
+                    statusMsg = "QR scanned! Tap 'Pair with PC' to enroll."
+                }
+            }
+            .addOnFailureListener { err ->
+                statusMsg = "QR scan failed: ${err.message}"
+            }
+    }
 
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("One-Time mTLS Pairing", style = MaterialTheme.typography.titleMedium)
             Text(
-                "Run `aegislink pair` on your PC, then paste or open the `aegislink://pair?...` URI below.",
+                "Run `aegislink pair` or `aegislink serve --ngrok --ngrok-pair` on your PC, then scan the QR code or paste the URI below.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
             )
+            OutlinedButton(
+                enabled = !pairingBusy,
+                onClick = { startQrScan() },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Scan Pairing QR Code")
+            }
             OutlinedTextField(
                 value = uriInput,
                 onValueChange = { uriInput = it },
@@ -1129,15 +1163,35 @@ private fun PairingSecurityTab(
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 4,
             )
+            OutlinedTextField(
+                value = passphraseInput,
+                onValueChange = { passphraseInput = it },
+                label = { Text("PC Key Passphrase (only if set on PC)") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                "If your PC keys are encrypted with `aegislink passwd`, enter the passphrase once here. Once paired, you will never need to enter it on this phone again.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+            )
             Button(
                 enabled = !pairingBusy && uriInput.isNotBlank(),
                 onClick = {
                     pairingBusy = true
                     statusMsg = "Performing TLS 1.3 pinned CSR enrollment..."
                     scope.launch {
-                        runCatching { PairingClient.enroll(vault, uriInput) }
+                        runCatching {
+                            PairingClient.enroll(
+                                vault = vault,
+                                rawUri = uriInput,
+                                passphrase = passphraseInput,
+                            )
+                        }
                             .onSuccess { enrolled ->
                                 profile = enrolled
+                                passphraseInput = ""
                                 statusMsg = "Paired securely with ${enrolled.pcName}!"
                                 onPairingChanged(true)
                                 AegisTunnelService.start(context)

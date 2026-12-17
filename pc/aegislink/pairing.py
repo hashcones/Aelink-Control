@@ -169,6 +169,15 @@ class PairingServer:
         if not hmac.compare_digest(provided_token, self.session.token):
             return {"ok": False, "error": "Invalid pairing token"}
 
+        # If the PC's keys are passphrase-protected, require the Android app to supply it once during enrollment
+        if self.pki.has_encrypted_keys() and self.pki.passphrase:
+            provided_pw = str(req.get("passphrase", ""))
+            if not provided_pw or not hmac.compare_digest(provided_pw, self.pki.passphrase):
+                return {
+                    "ok": False,
+                    "error": "PC key passphrase is required (or incorrect). Enter the passphrase in the Pairing tab.",
+                }
+
         device_name = str(req.get("device_name", "Android Device")).strip()[:64] or "Android Device"
         csr_pem_str = str(req.get("csr_pem", ""))
         if len(csr_pem_str) > 16384:
