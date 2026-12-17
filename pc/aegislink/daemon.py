@@ -920,6 +920,8 @@ class AegisLinkServer:
                     timeout=4.0,
                 )
                 assert self._ssl_ctx is not None
+                await writer.drain()
+                writer.transport.resume_reading()
                 loop = asyncio.get_running_loop()
                 protocol = writer._protocol  # type: ignore[attr-defined]
                 new_transport = await asyncio.wait_for(
