@@ -1,3 +1,7 @@
 <resources>
-    <style name="Theme.AyeLink" parent="android:Theme.Material.NoActionBar" />
+    <style name="Theme.AyeLink" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0E1621</item>
+        <item name="android:statusBarColor">#0E1621</item>
+        <item name="android:navigationBarColor">#182332</item>
+    </style>
 </resources>

@@ -34,17 +34,50 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Generate Gradle wrapper and build Android release APK
+      - name: Prepare Android release signing keystore
+        id: keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="${{ runner.temp }}/ayelink-release.jks"
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            echo "AYELINK_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "AYELINK_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "AYELINK_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "AYELINK_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Using permanent release keystore from GitHub Secrets."
+          else
+            # Fallback ephemeral beta signing key so the beta APK is still installable
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -alias ayelink-beta \
+              -keyalg RSA -keysize 2048 -validity 365 \
+              -storepass ayelink-beta-temp \
+              -keypass ayelink-beta-temp \
+              -dname "CN=Aye-Link Beta, OU=Beta, O=Aye-Link, C=AU"
+            echo "AYELINK_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "AYELINK_KEYSTORE_PASSWORD=ayelink-beta-temp" >> "$GITHUB_ENV"
+            echo "AYELINK_KEY_ALIAS=ayelink-beta" >> "$GITHUB_ENV"
+            echo "AYELINK_KEY_PASSWORD=ayelink-beta-temp" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_BASE64 not set; signed with ephemeral beta keystore."
+          fi
+
+      - name: Generate Gradle wrapper and build signed Android beta APK
         working-directory: android
         run: |
           gradle wrapper --gradle-version 8.9
           chmod +x gradlew
           ./gradlew assembleRelease
 
-      - name: Upload Android release APK
+      - name: Upload Android beta APK
         uses: actions/upload-artifact@v4
         with:
-          name: ayelink-android-release
+          name: ayelink-android-beta-release
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 

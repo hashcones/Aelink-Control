@@ -12,14 +12,29 @@ android {
         applicationId = "dev.ayelink.app"
         minSdk = 29 // Android 10+ (TLS 1.3 native, StrongBox/TEE, modern Foreground Services)
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0-beta.1"
+    }
+
+    signingConfigs {
+        create("release") {
+            val keystorePath = System.getenv("AYELINK_KEYSTORE_PATH")
+            if (!keystorePath.isNullOrBlank()) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("AYELINK_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("AYELINK_KEY_ALIAS")
+                keyPassword = System.getenv("AYELINK_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (!System.getenv("AYELINK_KEYSTORE_PATH").isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

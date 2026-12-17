@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -80,6 +81,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -89,6 +91,7 @@ import androidx.fragment.app.FragmentActivity
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import dev.ayelink.app.R
 import dev.ayelink.app.adb.AdbPortDiscoverer
 import dev.ayelink.app.crypto.AppConfig
 import dev.ayelink.app.crypto.SecureVault
@@ -127,13 +130,17 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             AegisTheme {
-                if (!unlocked) {
-                    LockedGateScreen(onUnlockClick = { promptBiometricUnlock() })
-                } else {
-                    AyeLinkAppScreen(
-                        vault = vault,
-                        initialPairingUri = incomingPairingUri,
-                    )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (!unlocked) {
+                        LockedGateScreen(onUnlockClick = { promptBiometricUnlock() })
+                    } else {
+                        AyeLinkAppScreen(
+                            vault = vault,
+                            initialPairingUri = incomingPairingUri,
+                        )
+                    }
+                    // Cold-start launch animation (skipped when resuming from background)
+                    AyeLinkSplashOverlay()
                 }
             }
         }
@@ -349,17 +356,30 @@ private fun TunnelStatusHeader(
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(20.dp),
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(12.dp)
-                        .clip(CircleShape)
-                        .background(statusColor)
-                )
-                Spacer(Modifier.width(10.dp))
+                Box(modifier = Modifier.size(40.dp)) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ayelink_icon),
+                        contentDescription = "Aye-Link",
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(12.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surface)
+                            .padding(2.dp)
+                            .clip(CircleShape)
+                            .background(statusColor),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = if (state.pcName.isNotBlank()) "Aye-Link • ${state.pcName}" else "Aye-Link",
